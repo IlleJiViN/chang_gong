@@ -1,0 +1,6 @@
+{
+  "minimumDutyPercent": 70,
+  "defaultSeconds": 1,
+  "defaultHz": 20000,
+  "defaultPort": "COM6"
+}

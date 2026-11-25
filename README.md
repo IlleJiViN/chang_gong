@@ -1,29 +1,51 @@
-# ESP32 Wi-Fi 설정
+# ESP32 보트 하드웨어 테스트
 
-`wifi_setup/secrets.h`의 설정으로 ced에 접속합니다. 비밀번호 파일은 Git에서 제외합니다.
+ESP32 Dev Module(`esp32:esp32:esp32`), Arduino 코어 3.3.12, 115200bps를 기준으로 합니다.
+각 디렉터리는 따로 컴파일·업로드하는 스케치입니다. 한 스케치를 업로드하면 현재 펌웨어가 교체됩니다.
 
-보드: ESP32 Dev Module (`esp32:esp32:esp32`), 시리얼: 115200bps.
-전원을 켜면 자동 접속하고, 연결되면 IP와 신호 세기를 출력합니다.
+| 디렉터리 | 용도 | 안내 |
+| --- | --- | --- |
+| `motor_serial/` | DRV8833 A채널 USB 제어·출력 보정 | [사용법](motor_serial/README.md), [배선 하네스](motor_serial/HARNESS.md) |
+| `motor_ping/` | ping으로 DC 모터 시험 | [사용법](motor_ping/README.md) |
+| `servo_ping/` | GPIO27 MG996R 서보 시험 | [사용법](servo_ping/README.md) |
+| `wifi_setup/` | Wi-Fi 접속·현재 IP 확인 | [사용법](wifi_setup/README.md) |
 
-PowerShell에서 프로젝트 폴더를 연 뒤:
+## 모터 설정과 실행
+
+[motor_serial/motor_config.json](motor_serial/motor_config.json)에 최소 회전 출력과 기본 시간·주파수·포트를 설정합니다.
+최소값 기본은 사용자 시험에서 관찰한 **70%**입니다. 0은 정지하고, 1~69는 실행하지 않습니다.
+파일 수정은 다음 실행부터 반영되며 ESP32 재업로드는 필요 없습니다.
+
+프로젝트 루트 PowerShell에서:
 
 ```powershell
-.\.tools\arduino-cli.exe compile --fqbn esp32:esp32:esp32 wifi_setup
-.\.tools\arduino-cli.exe upload --fqbn esp32:esp32:esp32 -p COM6 wifi_setup
-.\.tools\arduino-cli.exe monitor -p COM6 --config baudrate=115200
+.\motor_serial\run.ps1 80 2 -DryRun  # 전송할 명령만 확인, 모터 구동 없음
+.\motor_serial\run.ps1 80 2          # 80%로 2초 구동 후 자동 정지
+.\motor_serial\run.ps1 0             # 정지
 ```
 
-출력의 IP로 `ping -n 20 실제IP`를 실행합니다. 라즈베리파이는 `ping -c 20 실제IP`를 사용합니다.
-PC와 ESP32는 같은 LAN에 있어야 합니다. 응답이 없으면 IP 변경과 공유기의 기기 간 통신 차단 설정을 확인합니다.
-USB 충전기로 전원을 공급해도 자동으로 연결됩니다. 재부팅하면 DHCP IP가 바뀔 수 있습니다.
+숫자 없이 실행하면 설정된 최소 출력과 기본 시간으로 구동합니다.
+최소값 검사는 PC 실행 도구의 동작이며 원시 시리얼·ping 시험에는 적용되지 않습니다.
+배선과 실제 모터 전원은 [하네스 연결표](motor_serial/HARNESS.md)를 따릅니다.
 
-재부팅 후 IP를 다시 확인하려면 프로젝트 폴더에서 실행합니다:
+## 빌드와 검증
+
+Arduino CLI를 `.tools/arduino-cli.exe`에 준비하고 ESP32 코어를 설치한 환경에서:
 
 ```powershell
-.\monitor.ps1 -Reset -Seconds 20
+.\.tools\arduino-cli.exe compile --fqbn esp32:esp32:esp32 --build-path build/motor_serial motor_serial
+.\motor_serial\test_settings.ps1     # 보드 없이 설정·최소값 정책 검사
+.\motor_serial\check_wiring.ps1      # 도면·코드 연결 대조
 ```
 
-설치된 ESP32 보드 패키지: 3.3.12.
-실물 확인: ESP32-D0WD-V3 revision v3.1, COM6 업로드 및 기록 데이터 검증 성공.
-ced 접속 IP: `10.251.46.117` (DHCP 주소), RSSI -26 dBm.
-PC에서 ping 20회 전송, 20회 응답, 손실 0% 확인.
+업로드·실기 입력 검사·실제 구동 명령은 모듈별 사용법에 구분해 두었습니다.
+빌드 결과, 시리얼 로그, SVG 미리보기는 Git에서 제외된 `build/`에 둡니다.
+
+## 배선 자료
+
+- [전체 보트 배선도](아틀란티스_보트_점퍼선배선도.svg)
+- [서보·IMU를 제외한 모터 전용 배선도](아틀란티스_모터전용_배선도.svg)
+- [ESP32 없이 드라이버를 비교하는 단독 진단도](DRV8833_단독_고장진단.svg)
+
+SVG의 단자 위치는 실물 인쇄 글씨와 대조합니다. 시리얼 로그나 도면 검사만으로 회전을 확인했다고 판단하지 않습니다.
+기여 방법과 검증 기준은 [AGENTS.md](AGENTS.md)에 정리했습니다.

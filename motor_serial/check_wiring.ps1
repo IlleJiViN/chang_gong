@@ -65,7 +65,8 @@ foreach ($sketch in @('motor_serial','motor_ping')) {
             throw "$sketch GPIO mismatch: $pinName"
         }
     }
-    if ($source -notmatch 'ledcWrite\(AIN2_PIN, 0\)' -or
+    if (($source -notmatch 'ledcWrite\(AIN2_PIN, 0\)' -and
+         $source -notmatch 'digitalWrite\(AIN2_PIN, LOW\)') -or
         $source -notmatch 'ledcWrite\(AIN1_PIN, duty\)' -or
         $source -notmatch 'digitalWrite\(STBY_PIN, LOW\)') {
         throw "$sketch no longer matches the forward PWM and disable logic shown."
