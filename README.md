@@ -5,6 +5,7 @@ ESP32 Dev Module(`esp32:esp32:esp32`), Arduino 코어 3.3.12, 115200bps를 기�
 
 | 디렉터리 | 용도 | 안내 |
 | --- | --- | --- |
+| `boat_ping/` | ping 한 번으로 서보·DC 모터 정·역회전 가감속 시험 | [사용법·설정](boat_ping/README.md) |
 | `motor_serial/` | DRV8833 A채널 USB 제어·출력 보정 | [사용법](motor_serial/README.md), [배선 하네스](motor_serial/HARNESS.md) |
 | `motor_ping/` | ping으로 DC 모터 시험 | [사용법](motor_ping/README.md) |
 | `servo_ping/` | GPIO27 MG996R 서보 시험 | [사용법](servo_ping/README.md) |
@@ -25,7 +26,8 @@ ESP32 Dev Module(`esp32:esp32:esp32`), Arduino 코어 3.3.12, 115200bps를 기�
 ```
 
 숫자 없이 실행하면 설정된 최소 출력과 기본 시간으로 구동합니다.
-최소값 검사는 PC 실행 도구의 동작이며 원시 시리얼·ping 시험에는 적용되지 않습니다.
+위 JSON의 최소값 검사는 PC 실행 도구에 적용됩니다. 통합 무선 시험은
+[boat_ping/config.h](boat_ping/config.h)의 최소값을 펌웨어에서 검사하며, 기존 개별 시험은 각 사용법을 따릅니다.
 배선과 실제 모터 전원은 [하네스 연결표](motor_serial/HARNESS.md)를 따릅니다.
 
 ## 빌드와 검증
@@ -36,6 +38,7 @@ Arduino CLI를 `.tools/arduino-cli.exe`에 준비하고 ESP32 코어를 설치�
 .\.tools\arduino-cli.exe compile --fqbn esp32:esp32:esp32 --build-path build/motor_serial motor_serial
 .\motor_serial\test_settings.ps1     # 보드 없이 설정·최소값 정책 검사
 .\motor_serial\check_wiring.ps1      # 도면·코드 연결 대조
+.\boat_ping\test.ps1                # 통합 설정·SVG 핀 대조, 모터 구동 없음
 ```
 
 업로드·실기 입력 검사·실제 구동 명령은 모듈별 사용법에 구분해 두었습니다.

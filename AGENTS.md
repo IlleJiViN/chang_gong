@@ -7,9 +7,10 @@ This repository contains independent Arduino sketches for an ESP32 Dev Module:
 - `wifi_setup/`: Wi-Fi connection and IP reporting.
 - `servo_ping/`: GPIO 27 servo tests triggered by ICMP ping.
 - `motor_ping/`: network-triggered DRV8833 tests.
+- `boat_ping/`: combined ping-triggered servo and forward/reverse DC ramps; firmware settings in `config.h`.
 - `motor_serial/`: USB motor control, configuration, PowerShell checks, and `HARNESS.md` wiring reference.
 
-Keep each sketch's primary `.ino` filename identical to its directory name. Root SVGs are wiring assets; preserve their filenames because documentation links to them. `.tools/` contains the local Arduino CLI; generated binaries, previews, and logs belong in ignored `build/`.
+Keep each sketch's primary `.ino` filename identical to its directory name. Preserve root SVG filenames for documentation links. `.tools/` contains the Arduino CLI; generated binaries, previews, and logs belong in ignored `build/`.
 
 ## Build, Test, and Development Commands
 
@@ -20,9 +21,10 @@ Run PowerShell commands from the repository root:
 .\motor_serial\test_settings.ps1
 .\motor_serial\check_wiring.ps1
 .\motor_serial\run.ps1 80 2 -DryRun
+.\boat_ping\test.ps1
 ```
 
-These compile firmware, test host configuration without hardware, compare wiring metadata, and preview a command without opening a serial port. Upload a selected sketch with `arduino-cli.exe upload --fqbn esp32:esp32:esp32 -p COM6 --input-dir build/motor_serial motor_serial`. Actual ports may differ. Close other serial monitors first.
+These compile firmware and check configuration, wiring, and command previews without moving hardware. Upload a selected sketch with `arduino-cli.exe upload --fqbn esp32:esp32:esp32 -p COM6 --input-dir build/motor_serial motor_serial`. Actual ports may differ. Close other serial monitors first.
 
 ## Coding Style & Naming Conventions
 
@@ -34,8 +36,8 @@ There is no testing framework or numerical coverage requirement. Name executable
 
 ## Commit & Pull Request Guidelines
 
-History uses brief, free-form subjects, including Korean; no prefix convention is established. Write descriptive, focused subjects. PRs should explain behavior changes, reference applicable issues, and list validation results. For wiring changes, include an SVG preview and identify changed terminals. Preserve unrelated working-tree edits.
+Use brief, descriptive commit subjects; history has no required prefix. PRs should explain behavior changes, reference applicable issues, and list validation results. For wiring changes, include an SVG preview and identify changed terminals. Preserve unrelated working-tree edits.
 
 ## Hardware & Configuration
 
-Edit `motor_serial/motor_config.json` for host-side calibration. Zero always means stop; positive output below the configured minimum is rejected. Keep external 5V motor power and common GND explicit. Never connect the standalone diagnostic's 5V control leads to ESP32 GPIOs. Wi-Fi credentials belong in ignored `wifi_setup/secrets.h`; keep credentials out of tracked files, including the existing `.env`.
+Edit `motor_serial/motor_config.json` for host-side calibration or `boat_ping/config.h` for combined wireless firmware (rebuild/upload required). Zero always means stop; positive output below the configured minimum is rejected. `boat_ping/test.ps1 -RunMotion` explicitly enables moving hardware checks. Keep external 5V motor power and common GND explicit. Never connect the standalone diagnostic's 5V control leads to ESP32 GPIOs. Wi-Fi credentials belong in ignored `wifi_setup/secrets.h`; keep credentials out of tracked files, including the existing `.env`.
