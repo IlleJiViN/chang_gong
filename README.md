@@ -3,6 +3,10 @@
 ESP32 Dev Module(`esp32:esp32:esp32`), Arduino 코어 3.3.12, 115200bps를 기준으로 합니다.
 각 디렉터리는 따로 컴파일·업로드하는 스케치입니다. 한 스케치를 업로드하면 현재 펌웨어가 교체됩니다.
 
+3D 프린터용 선체, 조향·추진 부품, 부력 계산표는 [보트 출력 파일과 조립 안내](boat_hull/README.md)에 있습니다.
+
+5 mm 폼보드로 만드는 시험선은 [A4 실물 재단 도안](build/atlantis-foam/재단도안_A4_실물크기.pdf), [그림 조립 안내](build/atlantis-foam/그림_조립안내.pdf), [폼보드 키트 ZIP](build/Atlantis-foam-kit.zip)을 사용합니다.
+
 | 디렉터리 | 용도 | 안내 |
 | --- | --- | --- |
 | `boat_ping/` | ping 한 번으로 서보·DC 모터 정·역회전 가감속 시험 | [사용법·설정](boat_ping/README.md) |
