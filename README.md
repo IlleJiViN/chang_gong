@@ -9,6 +9,7 @@ ESP32 Dev Module(`esp32:esp32:esp32`), Arduino 코어 3.3.12, 115200bps를 기�
 
 | 디렉터리 | 용도 | 안내 |
 | --- | --- | --- |
+| `imu_test/` | MPU-9250 9축 단독 무선 검사 | [배선·실행·검사](imu_test/README.md) |
 | `boat_ping/` | ping 한 번으로 서보·DC 모터 정·역회전 가감속 시험 | [사용법·설정](boat_ping/README.md) |
 | `motor_serial/` | DRV8833 A채널 USB 제어·출력 보정 | [사용법](motor_serial/README.md), [배선 하네스](motor_serial/HARNESS.md) |
 | `motor_ping/` | ping으로 DC 모터 시험 | [사용법](motor_ping/README.md) |
@@ -43,6 +44,7 @@ Arduino CLI를 `.tools/arduino-cli.exe`에 준비하고 ESP32 코어를 설치�
 .\motor_serial\test_settings.ps1     # 보드 없이 설정·최소값 정책 검사
 .\motor_serial\check_wiring.ps1      # 도면·코드 연결 대조
 .\boat_ping\test.ps1                # 통합 설정·SVG 핀 대조, 모터 구동 없음
+.\imu_test\test_imu.ps1             # IMU 배선·데이터 변환 검사, 네트워크·모터 사용 없음
 ```
 
 업로드·실기 입력 검사·실제 구동 명령은 모듈별 사용법에 구분해 두었습니다.
