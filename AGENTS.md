@@ -40,4 +40,6 @@ Use brief, descriptive commit subjects; history has no required prefix. PRs shou
 
 ## Hardware & Configuration
 
+When a task depends on a component's exact model number or selected purchase option, first read its entry in [아틀란티스 구매명세서](아틀란티스_구매명세서.md). Use the model number and option as listed.
+
 Edit `motor_serial/motor_config.json` for host-side calibration or `boat_ping/config.h` for combined wireless firmware (rebuild/upload required). Zero always means stop; positive output below the configured minimum is rejected. `boat_ping/test.ps1 -RunMotion` explicitly enables moving hardware checks. Keep external 5V motor power and common GND explicit. Never connect the standalone diagnostic's 5V control leads to ESP32 GPIOs. Wi-Fi credentials belong in ignored `wifi_setup/secrets.h`; keep credentials out of tracked files, including the existing `.env`.
