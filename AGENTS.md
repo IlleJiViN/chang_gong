@@ -9,6 +9,7 @@ Independent Arduino sketches target an ESP32 Dev Module:
 - `servo_ping/`: GPIO 27 servo tests triggered by ICMP ping.
 - `motor_ping/`: network-triggered DRV8833 tests.
 - `boat_ping/`: combined ping-triggered servo and forward/reverse DC ramps; firmware settings in `config.h`.
+- `boat_web/`: local browser controls for simultaneous propulsion and steering, using the `boat_ping/` calibration.
 - `motor_serial/`: USB motor control, configuration, PowerShell checks, and `HARNESS.md` wiring reference.
 
 Match each `.ino` filename to its directory. Preserve root SVG filenames. Keep the Arduino CLI in `.tools/` and generated binaries, previews, and logs in ignored `build/`.

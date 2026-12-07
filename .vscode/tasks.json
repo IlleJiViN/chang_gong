@@ -26,7 +26,7 @@
       "id": "sketch",
       "type": "pickString",
       "description": "컴파일할 Arduino 스케치",
-      "options": ["imu_test", "boat_ping", "motor_serial", "motor_ping", "servo_ping", "wifi_setup"],
+      "options": ["boat_web", "imu_test", "boat_ping", "motor_serial", "motor_ping", "servo_ping", "wifi_setup"],
       "default": "servo_ping"
     }
   ]

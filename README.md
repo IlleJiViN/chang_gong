@@ -9,6 +9,7 @@ ESP32 Dev Module(`esp32:esp32:esp32`), Arduino 코어 3.3.12, 115200bps를 기�
 
 | 디렉터리 | 용도 | 안내 |
 | --- | --- | --- |
+| `boat_web/` | 브라우저 방향키로 추진·조향 동시 시험 | [접속·조작·업로드](boat_web/README.md) |
 | `imu_test/` | MPU-9250 9축 단독 무선 검사 | [배선·실행·검사](imu_test/README.md) |
 | `boat_ping/` | ping 한 번으로 서보·DC 모터 정·역회전 가감속 시험 | [사용법·설정](boat_ping/README.md) |
 | `motor_serial/` | DRV8833 A채널 USB 제어·출력 보정 | [사용법](motor_serial/README.md), [배선 하네스](motor_serial/HARNESS.md) |
