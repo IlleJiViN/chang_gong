@@ -1880,24 +1880,28 @@ class CameraWorker:
                             abs(servo_pan_pre - self._last_cal_servo[0]),
                             abs(servo_tilt_pre - self._last_cal_servo[1]),
                         )
-                    frame_force_recal = force_recal or bool(
+                    refresh_rot = bool(
                         visible_anchor_ids
                         and (bool(track_snap_pre.get("patrol_enabled")) or servo_delta_deg >= 0.5)
                     )
                     if (
                         cal_locked
-                        and not frame_force_recal
+                        and not force_recal
                         and servo_pan_pre is not None
                         and servo_tilt_pre is not None
                     ):
                         self._vision.update_locked_servo_angles(servo_pan_pre, servo_tilt_pre)
                     target_px = _extract_target_pixel(last_result, tag_corners, rule_box=pink_box, frame_size=(w, h))
                     vision_est = self._vision.estimate_frame(
-                        tag_corners, target_px, now_s=t0, force_recalibrate=frame_force_recal
+                        tag_corners,
+                        target_px,
+                        now_s=t0,
+                        force_recalibrate=force_recal,
+                        refresh_rotation=refresh_rot,
                     )
                     if (
                         cal_locked
-                        and frame_force_recal
+                        and force_recal
                         and servo_pan_pre is not None
                         and servo_tilt_pre is not None
                     ):
@@ -1907,8 +1911,12 @@ class CameraWorker:
                         self._last_cal_count = int(cal_info["count"])
                         if servo_pan_pre is not None and servo_tilt_pre is not None:
                             self._last_cal_servo = (servo_pan_pre, servo_tilt_pre)
+                    reproj_ok = cal_info.get("reproj_px") is None or float(cal_info["reproj_px"]) <= 12.0
+                    mount_ready = bool(cal_info.get("mount_fixed") or cal_locked or len(visible_anchor_ids) >= 2)
                     projection_valid = bool(
                         cal_info["calibrated"]
+                        and mount_ready
+                        and reproj_ok
                         and (visible_anchor_ids or cal_locked or servo_delta_deg <= 2.0)
                     )
                     cam_pose = cal_info.get("camera_pose")

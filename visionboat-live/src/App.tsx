@@ -341,9 +341,15 @@ export default function App() {
     if (camData && !sharedCam.offline) {
       camLocked = Boolean(camData?.calibration?.locked);
       const rawAnchors = camData?.calibration?.visible_anchor_tags;
+      const mappedAnchors = camData?.world_map?.mapped_anchors;
+      const anchorSet = new Set<number>();
       if (Array.isArray(rawAnchors)) {
-        visibleAnchors = rawAnchors.filter((v: unknown): v is number => typeof v === 'number');
+        for (const v of rawAnchors) if (typeof v === 'number') anchorSet.add(v);
       }
+      if (Array.isArray(mappedAnchors)) {
+        for (const v of mappedAnchors) if (typeof v === 'number') anchorSet.add(v);
+      }
+      visibleAnchors = Array.from(anchorSet).sort((a, b) => a - b);
       const cp = camData?.camera_pose ?? camData?.calibration?.camera_pose;
       if (
         cp &&

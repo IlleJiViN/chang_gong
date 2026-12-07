@@ -136,6 +136,10 @@ class GlobalWorldMap:
         has_yaw: bool,
         max_speed: float,
         max_accel: float,
+        vel_deadband: float = 0.025,
+        accel_deadband: float = 0.05,
+        pos_ema: float = 1.0,
+        snap_dist_m: float = 0.04,
         det_conf: float | None = None,
     ) -> _EntityState | None:
         if obs is not None and self._is_valid_obs(obs, require_yaw=has_yaw):
@@ -166,6 +170,12 @@ class GlobalWorldMap:
             yaw_rate = state.last_obs_yaw_rate_dps
             yaw_accel = state.last_obs_yaw_accel_dps2
 
+            if pos_ema < 1.0 and math.hypot(ox - state.x_m, oy - state.y_m) < snap_dist_m:
+                disp_x = pos_ema * ox + (1.0 - pos_ema) * state.x_m
+                disp_y = pos_ema * oy + (1.0 - pos_ema) * state.y_m
+            else:
+                disp_x, disp_y = ox, oy
+
             if dt > 8.0:
                 vx = vy = ax = ay = 0.0
                 yaw_rate = yaw_accel = 0.0
@@ -176,7 +186,7 @@ class GlobalWorldMap:
                     alpha_v = 1.0 if state.obs_count == 1 else 0.55
                     vx = alpha_v * vx_meas + (1.0 - alpha_v) * state.last_obs_vx_mps
                     vy = alpha_v * vy_meas + (1.0 - alpha_v) * state.last_obs_vy_mps
-                    if math.hypot(vx, vy) < 0.015:
+                    if math.hypot(vx, vy) < vel_deadband:
                         vx = vy = 0.0
                     if state.obs_count >= 2 and dt <= 1.5:
                         ax_meas = (vx - state.last_obs_vx_mps) / dt
@@ -186,7 +196,7 @@ class GlobalWorldMap:
                         ax = alpha_a * ax_meas + (1.0 - alpha_a) * state.last_obs_ax_mps2
                         ay = alpha_a * ay_meas + (1.0 - alpha_a) * state.last_obs_ay_mps2
                         ax, ay = _clamp_norm(ax, ay, max_accel)
-                        if math.hypot(ax, ay) < 0.02:
+                        if math.hypot(ax, ay) < accel_deadband:
                             ax = ay = 0.0
 
                 if has_yaw:
@@ -195,7 +205,7 @@ class GlobalWorldMap:
                     alpha_v = 1.0 if state.obs_count == 1 else 0.55
                     yaw_rate = alpha_v * rate_meas + (1.0 - alpha_v) * state.last_obs_yaw_rate_dps
                     yaw_rate = max(-360.0, min(360.0, yaw_rate))
-                    if abs(yaw_rate) < 1.0:
+                    if abs(yaw_rate) < 1.5:
                         yaw_rate = 0.0
                     if state.obs_count >= 2 and dt <= 1.5:
                         accel_meas = (yaw_rate - state.last_obs_yaw_rate_dps) / dt
@@ -203,12 +213,12 @@ class GlobalWorldMap:
                         alpha_a = 1.0 if state.obs_count == 2 else 0.40
                         yaw_accel = alpha_a * accel_meas + (1.0 - alpha_a) * state.last_obs_yaw_accel_dps2
                         yaw_accel = max(-360.0, min(360.0, yaw_accel))
-                        if abs(yaw_accel) < 2.0:
+                        if abs(yaw_accel) < 3.0:
                             yaw_accel = 0.0
 
             return _EntityState(
-                x_m=ox,
-                y_m=oy,
+                x_m=disp_x,
+                y_m=disp_y,
                 yaw_deg=oyaw,
                 vx_mps=vx,
                 vy_mps=vy,
@@ -289,6 +299,9 @@ class GlobalWorldMap:
                 has_yaw=True,
                 max_speed=1.5,
                 max_accel=1.5,
+                vel_deadband=0.025,
+                accel_deadband=0.05,
+                pos_ema=1.0,
             )
             self._target = self._update_entity(
                 self._target,
@@ -297,6 +310,10 @@ class GlobalWorldMap:
                 has_yaw=False,
                 max_speed=0.8,
                 max_accel=0.6,
+                vel_deadband=0.04,
+                accel_deadband=0.08,
+                pos_ema=0.55,
+                snap_dist_m=0.04,
                 det_conf=target_conf,
             )
             return self._snapshot_locked(now_s)

@@ -9,6 +9,8 @@ type CameraPoseMetric = { x_m: number; y_m: number; z_m: number; pan_deg: number
 type CalibrationInfo = {
   calibrated: boolean;
   locked?: boolean;
+  mount_fixed?: boolean;
+  learned_anchors?: number[];
   anchor_tags: number[];
   anchor_count: number;
   visible_anchor_tags?: number[];
@@ -525,8 +527,13 @@ export function CameraYoloPanel({ compact = false }: { compact?: boolean } = {})
           {(status.camera_pose ?? status.calibration?.camera_pose) && (() => {
             const cp = status.camera_pose ?? status.calibration!.camera_pose!;
             return (
-              <p className="mt-0.5 font-mono text-[11px] text-blue-700">
-                카메라 ({cp.x_m.toFixed(2)}, {cp.y_m.toFixed(2)}, {cp.z_m.toFixed(2)})m
+              <p className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-blue-700">
+                <span>카메라 ({cp.x_m.toFixed(2)}, {cp.y_m.toFixed(2)}, {cp.z_m.toFixed(2)})m</span>
+                {status.calibration?.mount_fixed && (
+                  <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-sans text-[10px] font-bold text-emerald-800">
+                    거치대 좌표 고정됨
+                  </span>
+                )}
               </p>
             );
           })()}

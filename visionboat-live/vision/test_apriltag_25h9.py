@@ -1039,6 +1039,84 @@ class AprilTag25h9Test(unittest.TestCase):
             httpd.server_close()
             app.close()
 
+    def test_static_mount_fixes_camera_xyz_across_single_tag_pan_tilt_sweeps(self):
+        from vision.boat_vision import BoatVision, _rot_corners_z, default_cardinal_calibration
+
+        cal = default_cardinal_calibration(frame_size_px=(640, 480))
+        vision = BoatVision(cal, recalibrate_interval_s=0.25, static_mount=True)
+        cam_pos = np.array([0.55, -0.35, 0.70], dtype=np.float64)
+
+        def make_view(look_at: np.ndarray):
+            fwd = look_at - cam_pos
+            fwd /= np.linalg.norm(fwd)
+            right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
+            right /= np.linalg.norm(right)
+            down = np.cross(fwd, right)
+            r = np.column_stack([right, down, fwd]).T
+            t = -r @ cam_pos
+            rv, _ = cv2.Rodrigues(r)
+            return rv, t
+
+        def proj(pts, rv, t):
+            out, _ = cv2.projectPoints(np.asarray(pts, dtype=np.float64), rv, t, cal.camera_matrix, cal.dist_coeffs)
+            return out.reshape(4, 2)
+
+        rotated_tags = {
+            1: _rot_corners_z(cal.world_tags[1], math.radians(35.0)),
+            2: _rot_corners_z(cal.world_tags[2], math.radians(-70.0)),
+            3: _rot_corners_z(cal.world_tags[3], math.radians(115.0)),
+            4: _rot_corners_z(cal.world_tags[4], math.radians(-22.0)),
+        }
+
+        # 1. Multi-tag initial acquisition looking near center
+        rv0, tv0 = make_view(np.array([0.0, 0.0, -0.21]))
+        all_px = {tid: proj(pts, rv0, tv0) for tid, pts in rotated_tags.items()}
+        est0 = vision.estimate_frame(all_px, now_s=1.0)
+        cal0 = est0["calibration"]
+        self.assertTrue(cal0["mount_fixed"])
+        c0 = cal0["cam_xyz"]
+        self.assertAlmostEqual(c0[0], 0.55, delta=0.04)
+        self.assertAlmostEqual(c0[1], -0.35, delta=0.04)
+        self.assertAlmostEqual(c0[2], 0.70, delta=0.04)
+        pan0 = cal0["camera_pose"]["pan_deg"]
+
+        # 2. Rotate camera around the SAME static mount to look at ONLY Tag 1 + moving boat
+        rv1, tv1 = make_view(cal.world_tags[1].mean(axis=0))
+        half = cal.boat_tag_size_m / 2
+        boat_world = np.array([
+            [0.14 - half, -0.06 + half, 0.0],
+            [0.14 + half, -0.06 + half, 0.0],
+            [0.14 + half, -0.06 - half, 0.0],
+            [0.14 - half, -0.06 - half, 0.0],
+        ])
+        est1 = vision.estimate_frame(
+            {1: proj(rotated_tags[1], rv1, tv1), 0: proj(boat_world, rv1, tv1)},
+            now_s=1.5,
+            refresh_rotation=True,
+        )
+        cal1 = est1["calibration"]
+        self.assertTrue(cal1["mount_fixed"])
+        self.assertAlmostEqual(cal1["camera_pose"]["x_m"], cal0["camera_pose"]["x_m"], delta=1e-4)
+        self.assertAlmostEqual(cal1["camera_pose"]["y_m"], cal0["camera_pose"]["y_m"], delta=1e-4)
+        self.assertAlmostEqual(cal1["camera_pose"]["z_m"], cal0["camera_pose"]["z_m"], delta=1e-4)
+        self.assertGreater(abs(cal1["camera_pose"]["pan_deg"] - pan0), 5.0)
+        self.assertIsNotNone(est1["boat"])
+        self.assertAlmostEqual(est1["boat"]["x_m"], 0.14, delta=0.02)
+        self.assertAlmostEqual(est1["boat"]["y_m"], -0.06, delta=0.02)
+
+        # 3. Sweep to ONLY Tag 4 -> cam_xyz MUST remain identical to c0, pan updates cleanly
+        rv4, tv4 = make_view(cal.world_tags[4].mean(axis=0))
+        est4 = vision.estimate_frame(
+            {4: proj(rotated_tags[4], rv4, tv4)},
+            now_s=2.0,
+            refresh_rotation=True,
+        )
+        cal4 = est4["calibration"]
+        self.assertAlmostEqual(cal4["camera_pose"]["x_m"], cal0["camera_pose"]["x_m"], delta=1e-4)
+        self.assertAlmostEqual(cal4["camera_pose"]["y_m"], cal0["camera_pose"]["y_m"], delta=1e-4)
+        self.assertAlmostEqual(cal4["camera_pose"]["z_m"], cal0["camera_pose"]["z_m"], delta=1e-4)
+        self.assertGreater(abs(cal4["camera_pose"]["pan_deg"] - cal1["camera_pose"]["pan_deg"]), 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()
