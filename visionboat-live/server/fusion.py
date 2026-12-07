@@ -22,6 +22,14 @@ def _wrap(angle):
     return (angle + 180) % 360 - 180
 
 
+def _clamp_norm(vx, vy, max_mag):
+    mag = math.hypot(vx, vy)
+    if mag <= max_mag or mag <= 1e-12:
+        return vx, vy
+    scale = max_mag / mag
+    return vx * scale, vy * scale
+
+
 def _point(value, *, heading=False):
     if value is None:
         return None
@@ -48,6 +56,8 @@ class _Pose:
     camera_yaw_deg: float
     camera_yaw_rate_dps: float | None
     gyro_corrected: bool
+    accel: tuple[float, float] | None = None
+    camera_yaw_accel_dps2: float | None = None
 
 
 class PoseFusion:
@@ -74,15 +84,23 @@ class PoseFusion:
     fallback_vel_damping_hz = 1.6
     fallback_accel_deadband_mps2 = 0.15
     fallback_max_accel_mps2 = 2.5
-    fallback_bound_radius_m = 0.65
+    fallback_bound_radius_m = 0.60
+    max_target_speed_mps = 0.8
+    max_target_accel_mps2 = 0.6
 
-    def __init__(self, gyro_z_sign=1, imu_fallback_ms=0):
+    def __init__(self, gyro_z_sign=1, imu_fallback_ms=0, target_hold_ms=0, kinematic_hold_ms=0):
         if not _finite(gyro_z_sign) or gyro_z_sign not in (-1, 1):
             raise ValueError('gyro_z_sign must be +1 or -1')
         if not _finite(imu_fallback_ms) or imu_fallback_ms < 0:
             raise ValueError('imu_fallback_ms must be non-negative')
+        if not _finite(target_hold_ms) or target_hold_ms < 0:
+            raise ValueError('target_hold_ms must be non-negative')
+        if not _finite(kinematic_hold_ms) or kinematic_hold_ms < 0:
+            raise ValueError('kinematic_hold_ms must be non-negative')
         self._gyro_z_sign = gyro_z_sign
         self._imu_fallback_ms = float(imu_fallback_ms)
+        self._target_hold_ms = float(target_hold_ms)
+        self._kinematic_hold_ms = float(kinematic_hold_ms)
         self._lock = threading.RLock()
         self.reset()
 
@@ -94,6 +112,7 @@ class PoseFusion:
             self._last_receive_ms = None
             self._raw_pose = None
             self._target = None
+            self._target_state = None
             self._pose = None
             self._fallback = None
             self._pos_error = None
@@ -119,13 +138,13 @@ class PoseFusion:
         return True
 
     def _step_fallback(self, state, dt_ms, rate_dps, accel_xy):
-        t_ms, x_m, y_m, yaw_deg, vx, vy, anchor_t_ms, _prev_rate = state
+        t_ms, x_m, y_m, yaw_deg, vx, vy, anchor_t_ms, _prev_rate, fb_ax, fb_ay, fb_yaw_accel = state
         if dt_ms <= 0 or dt_ms > self.fallback_max_imu_age_ms:
-            return (t_ms + dt_ms, x_m, y_m, yaw_deg, vx, vy, anchor_t_ms, rate_dps)
+            return (t_ms + dt_ms, x_m, y_m, yaw_deg, vx, vy, anchor_t_ms, rate_dps, fb_ax, fb_ay, fb_yaw_accel)
         dt = dt_ms / 1000.0
         yaw_mid_deg = _wrap(yaw_deg + 0.5 * (_prev_rate + rate_dps) * dt * 0.5)
         next_yaw = _wrap(yaw_deg + 0.5 * (_prev_rate + rate_dps) * dt)
-        ax_w, ay_w = 0.0, 0.0
+        ax_w, ay_w = fb_ax, fb_ay
         if accel_xy is not None:
             ax_b, ay_b = accel_xy
             if abs(ax_b) < self.fallback_accel_deadband_mps2:
@@ -153,7 +172,7 @@ class PoseFusion:
             s = self.fallback_bound_radius_m / r
             x_next *= s
             y_next *= s
-        return (t_ms + dt_ms, x_next, y_next, next_yaw, vx_next, vy_next, anchor_t_ms, rate_dps)
+        return (t_ms + dt_ms, x_next, y_next, next_yaw, vx_next, vy_next, anchor_t_ms, rate_dps, fb_ax, fb_ay, fb_yaw_accel)
 
     def _advance_fallback_sample(self, sample_ms, rate_dps, accel_xy):
         fb = self._fallback
@@ -212,6 +231,8 @@ class PoseFusion:
             self._last_receive_ms = received_ms
             self._raw_pose = boat
             self._target = target
+            if target is not None and self._target_hold_ms > 0:
+                self._update_target_state(target, capture_ms)
             if boat is None or received_ms - capture_ms >= self.max_pose_age_ms:
                 self._pose = None
                 self._pos_error = self._yaw_error = None
@@ -219,13 +240,43 @@ class PoseFusion:
             self._update_pose(boat, capture_ms, received_ms)
         return True
 
+    def _update_target_state(self, target, capture_ms):
+        tx, ty = target['x_m'], target['y_m']
+        prev = self._target_state
+        if prev is None or capture_ms - prev[0] > 8000:
+            self._target_state = (capture_ms, tx, ty, 0.0, 0.0, 0.0, 0.0, 1)
+            return
+        t0, x0, y0, vx0, vy0, ax0, ay0, count = prev
+        dt_s = (capture_ms - t0) / 1000.0
+        vx, vy, ax, ay = vx0, vy0, ax0, ay0
+        if 0.025 <= dt_s <= 8.0:
+            vx_meas = (tx - x0) / dt_s
+            vy_meas = (ty - y0) / dt_s
+            if math.hypot(vx_meas, vy_meas) <= self.max_target_speed_mps:
+                alpha_v = 1.0 if count == 1 else 0.55
+                vx = alpha_v * vx_meas + (1.0 - alpha_v) * vx0
+                vy = alpha_v * vy_meas + (1.0 - alpha_v) * vy0
+                if math.hypot(vx, vy) < 0.015:
+                    vx = vy = 0.0
+                if count >= 2 and dt_s <= 1.5:
+                    ax_meas, ay_meas = _clamp_norm((vx - vx0) / dt_s, (vy - vy0) / dt_s, self.max_target_accel_mps2)
+                    alpha_a = 1.0 if count == 2 else 0.40
+                    ax, ay = _clamp_norm(
+                        alpha_a * ax_meas + (1.0 - alpha_a) * ax0,
+                        alpha_a * ay_meas + (1.0 - alpha_a) * ay0,
+                        self.max_target_accel_mps2,
+                    )
+                    if math.hypot(ax, ay) < 0.02:
+                        ax = ay = 0.0
+        self._target_state = (capture_ms, tx, ty, vx, vy, ax, ay, count + 1)
+
     def _update_pose(self, boat, capture_ms, received_ms):
         raw_x, raw_y, raw_yaw = boat['x_m'], boat['y_m'], boat['yaw_deg']
         previous = self._pose
         if previous is None or capture_ms - previous.t_ms >= self.max_pose_age_ms:
             self._pose = _Pose(capture_ms, raw_x, raw_y, raw_x, raw_y, raw_yaw,
-                               None, raw_yaw, None, False)
-            self._fallback = (capture_ms, raw_x, raw_y, raw_yaw, 0.0, 0.0, capture_ms, 0.0)
+                               None, raw_yaw, None, False, None, None)
+            self._fallback = (capture_ms, raw_x, raw_y, raw_yaw, 0.0, 0.0, capture_ms, 0.0, 0.0, 0.0, 0.0)
             self._pos_error = self._yaw_error = None
             return
 
@@ -246,26 +297,53 @@ class PoseFusion:
             return
 
         velocity = previous.velocity
+        accel = previous.accel
         yaw_rate = previous.camera_yaw_rate_dps
+        yaw_accel = previous.camera_yaw_accel_dps2
         if elapsed_s >= 0.04:
             measured = ((raw_x - previous.camera_x_m) / elapsed_s,
                         (raw_y - previous.camera_y_m) / elapsed_s)
             if math.hypot(*measured) <= self.max_speed_mps:
                 velocity = measured if velocity is None else tuple(
                     0.65 * new + 0.35 * old for old, new in zip(velocity, measured))
+                if previous.velocity is not None and velocity is not None:
+                    ax_m, ay_m = _clamp_norm(
+                        (velocity[0] - previous.velocity[0]) / elapsed_s,
+                        (velocity[1] - previous.velocity[1]) / elapsed_s,
+                        1.5,
+                    )
+                    if accel is None:
+                        accel = (ax_m, ay_m)
+                    else:
+                        accel = _clamp_norm(
+                            0.40 * ax_m + 0.60 * accel[0],
+                            0.40 * ay_m + 0.60 * accel[1],
+                            1.5,
+                        )
+                    if math.hypot(*accel) < 0.02:
+                        accel = (0.0, 0.0)
             else:
                 velocity = None
+                accel = None
             yaw_rate = _wrap(raw_yaw - previous.camera_yaw_deg) / elapsed_s
             if abs(yaw_rate) > 720:
                 yaw_rate = None
+                yaw_accel = None
+            elif previous.camera_yaw_rate_dps is not None:
+                ya_m = max(-360.0, min(360.0, (yaw_rate - previous.camera_yaw_rate_dps) / elapsed_s))
+                yaw_accel = ya_m if yaw_accel is None else max(-360.0, min(360.0, 0.40 * ya_m + 0.60 * yaw_accel))
+                if abs(yaw_accel) < 2.0:
+                    yaw_accel = 0.0
         yaw = raw_yaw if yaw_pred is None else _wrap(yaw_pred + self.heading_gain * self._yaw_error)
         self._pose = _Pose(capture_ms, raw_x, raw_y, x_pred + self.position_gain * dx,
                            y_pred + self.position_gain * dy, yaw, velocity, raw_yaw,
-                           yaw_rate, yaw_pred is not None)
+                           yaw_rate, yaw_pred is not None, accel, yaw_accel)
         vx_f, vy_f = self._pose.velocity or (0.0, 0.0)
+        ax_f, ay_f = self._pose.accel or (0.0, 0.0)
         rate_f = self._pose.camera_yaw_rate_dps or 0.0
+        ya_f = self._pose.camera_yaw_accel_dps2 or 0.0
         self._fallback = (capture_ms, self._pose.x_m, self._pose.y_m, self._pose.yaw_deg,
-                          vx_f, vy_f, capture_ms, rate_f)
+                          vx_f, vy_f, capture_ms, rate_f, ax_f, ay_f, ya_f)
 
     def snapshot(self, now_ms):
         """Read pose and ages without advancing filters or creating a sample."""
@@ -301,24 +379,59 @@ class PoseFusion:
             pose = {'x_m': x, 'y_m': y, 'yaw_deg': yaw,
                     'speed_mps': None if fix.velocity is None else math.hypot(*fix.velocity),
                     'yaw_rate_dps': rate}
-        elif (self._imu_fallback_ms > 0 and self._fallback is not None
-                and imu_age is not None and imu_age <= self.fallback_max_imu_age_ms):
+        elif self._fallback is not None:
             fb = self._fallback
-            if 0 <= now_ms - fb[6] <= self._imu_fallback_ms:
-                dt_tail = now_ms - fb[0]
-                if 0 <= dt_tail <= self.fallback_max_imu_age_ms:
-                    fb = self._step_fallback(fb, dt_tail, fb[7], None)
+            if (self._imu_fallback_ms > 0 and imu_age is not None
+                    and imu_age <= self.fallback_max_imu_age_ms):
+                if 0 <= now_ms - fb[6] <= self._imu_fallback_ms:
+                    dt_tail = now_ms - fb[0]
+                    if 0 <= dt_tail <= self.fallback_max_imu_age_ms:
+                        fb = self._step_fallback(fb, dt_tail, fb[7], None)
+                    source = 'imu_fallback'
+                    pose = {
+                        'x_m': fb[1],
+                        'y_m': fb[2],
+                        'yaw_deg': fb[3],
+                        'speed_mps': math.hypot(fb[4], fb[5]),
+                        'yaw_rate_dps': fb[7],
+                    }
+            elif self._kinematic_hold_ms > 0 and 0 <= now_ms - fb[6] <= self._kinematic_hold_ms:
+                dt_s = max(0.0, (now_ms - fb[0]) / 1000.0)
+                vx_f, vy_f, prev_rate, ax_f, ay_f, yaw_accel = fb[4], fb[5], fb[7], fb[8], fb[9], fb[10]
+                x_k = fb[1] + vx_f * dt_s + 0.5 * ax_f * dt_s * dt_s
+                y_k = fb[2] + vy_f * dt_s + 0.5 * ay_f * dt_s * dt_s
+                r_k = math.hypot(x_k, y_k)
+                if r_k > self.fallback_bound_radius_m and r_k > 1e-12:
+                    s_k = self.fallback_bound_radius_m / r_k
+                    x_k *= s_k
+                    y_k *= s_k
+                vx_k, vy_k = _clamp_norm(vx_f + ax_f * dt_s, vy_f + ay_f * dt_s, self.max_speed_mps)
+                yaw_k = _wrap(fb[3] + prev_rate * dt_s + 0.5 * yaw_accel * dt_s * dt_s)
+                rate_k = max(-360.0, min(360.0, prev_rate + yaw_accel * dt_s))
                 source = 'imu_fallback'
                 pose = {
-                    'x_m': fb[1],
-                    'y_m': fb[2],
-                    'yaw_deg': fb[3],
-                    'speed_mps': math.hypot(fb[4], fb[5]),
-                    'yaw_rate_dps': fb[7],
+                    'x_m': x_k,
+                    'y_m': y_k,
+                    'yaw_deg': yaw_k,
+                    'speed_mps': math.hypot(vx_k, vy_k),
+                    'yaw_rate_dps': rate_k,
                 }
+        target_out = self._target.copy() if valid_target and self._target is not None else None
+        if target_out is None and self._target_hold_ms > 0 and self._target_state is not None:
+            t0, x0, y0, vx0, vy0, ax0, ay0, _cnt = self._target_state
+            if 0 <= now_ms - t0 <= self._target_hold_ms:
+                dt_s = (now_ms - t0) / 1000.0
+                xp = x0 + vx0 * dt_s + 0.5 * ax0 * dt_s * dt_s
+                yp = y0 + vy0 * dt_s + 0.5 * ay0 * dt_s * dt_s
+                rp = math.hypot(xp, yp)
+                if rp > self.fallback_bound_radius_m and rp > 1e-12:
+                    sp = self.fallback_bound_radius_m / rp
+                    xp *= sp
+                    yp *= sp
+                target_out = {'x_m': xp, 'y_m': yp}
         return {'source': source, 'pose': pose,
                 'raw_pose': self._raw_pose.copy() if valid_raw and self._raw_pose is not None else None,
-                'target': self._target.copy() if valid_target and self._target is not None else None,
+                'target': target_out,
                 'vision_age_ms': vision_age, 'imu_age_ms': imu_age, 'skew_ms': skew,
                 'position_residual_m': self._pos_error if valid_raw else None,
                 'yaw_residual_deg': self._yaw_error if valid_raw else None}

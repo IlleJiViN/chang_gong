@@ -22,7 +22,7 @@ const sourceLabels: Record<PoseSource, string> = {
   camera: '카메라 관측',
   fused: '카메라·IMU 융합',
   predicted: '짧은 IMU 예측',
-  imu_fallback: 'IMU 기반 fallback (태그 미검출)',
+  imu_fallback: '가속·속도/IMU 예측 유지',
   stale: '위치 만료 또는 검출 유실',
 };
 
@@ -243,11 +243,19 @@ export function LivePoolMap({ now }: { now: number }) {
   const data = feed?.data;
   const visionAge = data?.vision_age_ms != null && !unavailable ? data.vision_age_ms + elapsed : null;
   const imuAge = data?.imu_age_ms != null && !unavailable ? data.imu_age_ms + elapsed : null;
-  const source = data && !unavailable ? currentPoseSource(data, visionAge, imuAge) : 'waiting';
-  const freshVision = data && !unavailable && visionAge !== null && visionAge < DISPLAY_MAX_AGE_MS;
-  const pose = freshVision && source !== 'stale' && source !== 'waiting' ? data.pose : null;
-  const raw = freshVision && data.source !== 'stale' ? data.raw_pose : null;
-  const target = freshVision && data.source !== 'stale' ? data.target : null;
+  const isPersistentFallback = Boolean(data && !unavailable && data.source === 'imu_fallback' && data.pose);
+  const source: PoseSource = isPersistentFallback
+    ? 'imu_fallback'
+    : data && !unavailable
+      ? currentPoseSource(data, visionAge, imuAge)
+      : 'waiting';
+  const freshVision = Boolean(data && !unavailable && visionAge !== null && visionAge < DISPLAY_MAX_AGE_MS);
+  const pose = (isPersistentFallback || (freshVision && source !== 'stale' && source !== 'waiting')) ? data?.pose ?? null : null;
+  const raw = freshVision && data?.source !== 'stale' ? data?.raw_pose ?? null : null;
+  const target =
+    data && !unavailable && data.target && (freshVision || isPersistentFallback || data.source !== 'waiting')
+      ? data.target
+      : null;
   const history = data?.history ?? emptyHistory;
   let status = sourceLabels[source];
   if (source === 'stale' && raw) status = '예측 만료 · 카메라 관측';

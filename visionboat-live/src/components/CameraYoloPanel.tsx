@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Camera, Circle, Crosshair, FolderOpen, Lock, RefreshCw, RotateCcw, Square, Tag, Unlock, Video } from 'lucide-react';
+import { Camera, Circle, Compass, Crosshair, FolderOpen, Lock, RefreshCw, RotateCcw, Square, Tag, Unlock, Video } from 'lucide-react';
 import { patchSharedCameraStatus, useSharedCameraStatus } from '../api/liveFeedStore';
 
 type CameraModelOption = { key: string; label: string };
@@ -36,9 +36,13 @@ type RecordingInfo = {
 };
 type TrackingInfo = {
   enabled: boolean;
+  patrol_enabled?: boolean;
+  patrol_sector?: string | null;
+  patrol_waypoint_index?: number;
+  patrol_waypoint_count?: number;
   hold_only?: boolean;
   target_id: number;
-  state: 'off' | 'searching' | 'locked' | string;
+  state: 'off' | 'searching' | 'locked' | 'patrolling' | string;
   locked: boolean;
   connected: boolean;
   pantilt_mode?: string | null;
@@ -54,6 +58,40 @@ type TrackingInfo = {
   speed?: 'slow' | 'normal' | 'fast';
   commands_sent: number;
   error?: string | null;
+};
+type WorldMapAnchor = {
+  id: number;
+  label: string;
+  visible: boolean;
+  mapped: boolean;
+  age_s: number | null;
+  seen_count: number;
+  world_xy_m: [number, number] | null;
+};
+type WorldMapEntity = {
+  x_m: number;
+  y_m: number;
+  yaw_deg?: number;
+  vx_mps: number;
+  vy_mps: number;
+  ax_mps2: number;
+  ay_mps2: number;
+  speed_mps: number;
+  yaw_rate_dps?: number;
+  yaw_accel_dps2?: number;
+  observed: boolean;
+  source: 'observed' | 'predicted';
+  age_s: number;
+  obs_count: number;
+  det_conf?: number | null;
+};
+type WorldMapInfo = {
+  tank_radius_m: number;
+  mapped_anchors: number[];
+  coverage_pct: number;
+  anchors: Record<string, WorldMapAnchor>;
+  boat: WorldMapEntity | null;
+  target: WorldMapEntity | null;
 };
 type CameraStatus = {
   running: boolean;
@@ -73,6 +111,7 @@ type CameraStatus = {
   camera_pose?: CameraPoseMetric | null;
   boat_pose?: BoatPoseMetric | null;
   target_pose?: TargetPoseMetric | null;
+  world_map?: WorldMapInfo | null;
   tracking?: TrackingInfo | null;
   recording?: RecordingInfo | null;
   error: string | null;
@@ -109,6 +148,8 @@ export function CameraYoloPanel({ compact = false }: { compact?: boolean } = {})
     conf?: number;
     recalibrate?: boolean;
     track_enabled?: boolean;
+    patrol_enabled?: boolean;
+    reset_world_map?: boolean;
     track_tag?: number;
     invert_pan?: boolean;
     invert_tilt?: boolean;
@@ -312,26 +353,43 @@ export function CameraYoloPanel({ compact = false }: { compact?: boolean } = {})
         {(() => {
           const tr = status.tracking;
           if (!tr) return null;
-          const badgeClass = tr.hold_only
-            ? 'bg-blue-100 text-blue-900'
-            : !tr.enabled
-              ? 'bg-slate-200 text-slate-700'
-              : tr.locked
-                ? 'bg-emerald-100 text-emerald-900'
-                : 'bg-amber-100 text-amber-900';
-          const badgeText = tr.hold_only
-            ? '고정 홀드'
-            : !tr.enabled
-              ? '추격 중지'
-              : tr.locked
-                ? `ID #${tr.target_id} 잠금`
-                : `ID #${tr.target_id} 탐색 중`;
+          const badgeClass = tr.patrol_enabled
+            ? 'bg-indigo-100 text-indigo-900'
+            : tr.hold_only
+              ? 'bg-blue-100 text-blue-900'
+              : !tr.enabled
+                ? 'bg-slate-200 text-slate-700'
+                : tr.locked
+                  ? 'bg-emerald-100 text-emerald-900'
+                  : 'bg-amber-100 text-amber-900';
+          const badgeText = tr.patrol_enabled
+            ? `순회 매핑 · ${tr.patrol_sector ?? ''}`
+            : tr.hold_only
+              ? '고정 홀드'
+              : !tr.enabled
+                ? '추격 중지'
+                : tr.locked
+                  ? `ID #${tr.target_id} 잠금`
+                  : `ID #${tr.target_id} 탐색 중`;
           return <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${badgeClass}`}>{badgeText}</span>;
         })()}
       </div>
       {status.tracking ? (
         <div className="mt-2.5 space-y-2">
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={switching}
+              onClick={() => void updateConfig({ patrol_enabled: !status.tracking!.patrol_enabled })}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold cursor-pointer ${
+                status.tracking.patrol_enabled
+                  ? 'border-indigo-700 bg-indigo-700 text-white hover:bg-indigo-800'
+                  : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-100'
+              }`}
+            >
+              <Compass className="h-3.5 w-3.5" />
+              {status.tracking.patrol_enabled ? '동서남북 순회 중 (ON)' : '동서남북 순회 매핑'}
+            </button>
             <button
               type="button"
               disabled={switching}
@@ -627,6 +685,96 @@ export function CameraYoloPanel({ compact = false }: { compact?: boolean } = {})
     </div>
   );
 
+  const worldMap = status.world_map ?? null;
+  const worldMapCard = (
+    <div className={`rounded-xl border border-slate-200 bg-slate-50 ${compact ? 'p-3' : 'p-4'} space-y-2`}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+          <Compass className="h-4 w-4 text-indigo-700" />
+          글로벌 좌표계 실시간 매핑
+        </h3>
+        <div className="flex items-center gap-1.5">
+          <span className="rounded-full bg-indigo-100 px-2 py-0.5 font-mono text-[11px] font-bold text-indigo-900">
+            {worldMap ? `${worldMap.coverage_pct}% (${worldMap.mapped_anchors.length}/4)` : '—'}
+          </span>
+          <button
+            type="button"
+            disabled={switching}
+            onClick={() => void updateConfig({ reset_world_map: true })}
+            className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+          >
+            맵 초기화
+          </button>
+        </div>
+      </div>
+
+      {worldMap ? (
+        <>
+          <div className="flex flex-wrap gap-1.5">
+            {['1', '2', '3', '4'].map((key) => {
+              const a = worldMap.anchors[key];
+              if (!a) return null;
+              const cls = a.visible
+                ? 'border-emerald-300 bg-emerald-100 text-emerald-900'
+                : a.mapped
+                  ? 'border-teal-200 bg-teal-50 text-teal-800'
+                  : 'border-slate-200 bg-white text-slate-500';
+              return (
+                <span key={key} className={`rounded-full border px-2 py-0.5 font-mono text-[11px] font-semibold ${cls}`}>
+                  {a.label} {a.visible ? '실시간' : a.mapped ? `${a.age_s ?? 0}s전` : '미관측'}
+                </span>
+              );
+            })}
+          </div>
+
+          <div className="space-y-1.5 text-[11px]">
+            <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-slate-800">보트 글로벌 위치</span>
+                {worldMap.boat ? (
+                  <span className={`rounded-full px-2 py-0.5 font-bold ${worldMap.boat.observed ? 'bg-emerald-100 text-emerald-900' : 'bg-amber-100 text-amber-900'}`}>
+                    {worldMap.boat.observed ? '실시간' : `예측 (${worldMap.boat.age_s.toFixed(1)}s)`}
+                  </span>
+                ) : (
+                  <span className="text-slate-400">미관측</span>
+                )}
+              </div>
+              {worldMap.boat && (
+                <p className="mt-1 font-mono text-slate-700">
+                  ({worldMap.boat.x_m.toFixed(2)}, {worldMap.boat.y_m.toFixed(2)})m · {(worldMap.boat.yaw_deg ?? 0).toFixed(0)}°
+                  {' | '}v=({worldMap.boat.vx_mps.toFixed(2)}, {worldMap.boat.vy_mps.toFixed(2)})
+                  {' '}a=({worldMap.boat.ax_mps2.toFixed(2)}, {worldMap.boat.ay_mps2.toFixed(2)})
+                </p>
+              )}
+            </div>
+
+            <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-pink-700">피구조자 글로벌 위치</span>
+                {worldMap.target ? (
+                  <span className={`rounded-full px-2 py-0.5 font-bold ${worldMap.target.observed ? 'bg-emerald-100 text-emerald-900' : 'bg-amber-100 text-amber-900'}`}>
+                    {worldMap.target.observed ? '실시간' : `예측 (${worldMap.target.age_s.toFixed(1)}s)`}
+                  </span>
+                ) : (
+                  <span className="text-slate-400">미관측</span>
+                )}
+              </div>
+              {worldMap.target && (
+                <p className="mt-1 font-mono text-slate-700">
+                  ({worldMap.target.x_m.toFixed(2)}, {worldMap.target.y_m.toFixed(2)})m
+                  {' | '}v=({worldMap.target.vx_mps.toFixed(2)}, {worldMap.target.vy_mps.toFixed(2)})
+                  {' '}a=({worldMap.target.ax_mps2.toFixed(2)}, {worldMap.target.ay_mps2.toFixed(2)})
+                </p>
+              )}
+            </div>
+          </div>
+        </>
+      ) : (
+        <p className="text-xs text-slate-500">글로벌 맵 초기화 대기 중...</p>
+      )}
+    </div>
+  );
+
   return (
     <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm flex flex-col h-full" aria-label="노트북 카메라 YOLO 미리보기">
       <div className={`flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 ${compact ? 'px-4 py-2.5' : 'px-5 py-4'}`}>
@@ -665,7 +813,10 @@ export function CameraYoloPanel({ compact = false }: { compact?: boolean } = {})
           {videoFrame}
           {toolbarSection}
           <div className="grid sm:grid-cols-2 gap-3 items-start">
-            {panTiltCard}
+            <div className="space-y-3">
+              {panTiltCard}
+              {worldMapCard}
+            </div>
             <div className="space-y-3">
               {recordingCard}
               {tagsCard}
@@ -681,6 +832,7 @@ export function CameraYoloPanel({ compact = false }: { compact?: boolean } = {})
           </div>
           <div className="space-y-4">
             {panTiltCard}
+            {worldMapCard}
             {tagsCard}
             {detectionsCard}
             {recordingCard}

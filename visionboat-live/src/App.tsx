@@ -329,7 +329,13 @@ export default function App() {
     let visibleAnchors: number[] = [];
     let camLocked = false;
     let liveTarget: { x_m: number; y_m: number } | null = null;
-    let liveCamBoat: { x_m: number; y_m: number; yaw_deg: number } | null = null;
+    let liveCamBoat: {
+      x_m: number;
+      y_m: number;
+      yaw_deg: number;
+      speed_mps?: number | null;
+      yaw_rate_dps?: number | null;
+    } | null = null;
 
     const camData = sharedCam.data;
     if (camData && !sharedCam.offline) {
@@ -366,16 +372,18 @@ export default function App() {
         };
         updated = true;
       }
-      if (camData?.target_pose && Number.isFinite(camData.target_pose.x_m) && Number.isFinite(camData.target_pose.y_m)) {
-        liveTarget = camData.target_pose;
+      const tp = camData?.target_pose ?? camData?.world_map?.target;
+      if (tp && Number.isFinite(tp.x_m) && Number.isFinite(tp.y_m)) {
+        liveTarget = tp;
       }
+      const bp = camData?.boat_pose ?? camData?.world_map?.boat;
       if (
-        camData?.boat_pose &&
-        Number.isFinite(camData.boat_pose.x_m) &&
-        Number.isFinite(camData.boat_pose.y_m) &&
-        Number.isFinite(camData.boat_pose.yaw_deg)
+        bp &&
+        Number.isFinite(bp.x_m) &&
+        Number.isFinite(bp.y_m) &&
+        Number.isFinite(bp.yaw_deg)
       ) {
-        liveCamBoat = camData.boat_pose;
+        liveCamBoat = bp;
       }
     }
 
@@ -391,7 +399,7 @@ export default function App() {
       if (tel.pose && tel.source !== 'waiting' && tel.source !== 'stale') {
         liveBoatPose = tel.pose;
       }
-      if (tel.target) {
+      if (!liveTarget && tel.target) {
         liveTarget = tel.target;
       }
     }
@@ -406,8 +414,8 @@ export default function App() {
         y: liveBoatPose.y_m,
         z: 0,
         yawDeg: liveBoatPose.yaw_deg,
-        surgeSpeed: liveBoatPose.speed_mps ?? 0,
-        yawRateDeg: liveBoatPose.yaw_rate_dps ?? 0,
+        surgeSpeed: liveBoatPose.speed_mps ?? camData?.world_map?.boat?.speed_mps ?? 0,
+        yawRateDeg: liveBoatPose.yaw_rate_dps ?? camData?.world_map?.boat?.yaw_rate_dps ?? 0,
       };
       poseRef.current = nextPose;
       if (!liveTrailInitializedRef.current) {

@@ -19,7 +19,7 @@ const POSE_SOURCE_LABELS: Record<PoseSource, string> = {
   camera: '카메라 AprilTag',
   fused: '카메라·IMU 융합',
   predicted: 'IMU 단기 예측',
-  imu_fallback: 'IMU fallback (태그 미검출)',
+  imu_fallback: '가속·속도/IMU 예측 유지',
   stale: '위치 만료',
 };
 
@@ -68,6 +68,10 @@ export function ArrowDriveDashboard({
   const sharedCam = useSharedCameraStatus<{
     boat_pose?: { x_m: number; y_m: number; yaw_deg: number } | null;
     target_pose?: { x_m: number; y_m: number } | null;
+    world_map?: {
+      boat?: { x_m: number; y_m: number; yaw_deg: number } | null;
+      target?: { x_m: number; y_m: number } | null;
+    } | null;
   }>(true);
   const telemetry = sharedTel.data;
   const [clockWall, setClockWall] = useState(() => Date.now());
@@ -126,8 +130,8 @@ export function ArrowDriveDashboard({
 
   useEffect(() => {
     const camJson = sharedCam.data;
-    const bp = camJson?.boat_pose;
-    const tp = camJson?.target_pose;
+    const bp = camJson?.boat_pose ?? camJson?.world_map?.boat;
+    const tp = camJson?.target_pose ?? camJson?.world_map?.target;
     camFallbackRef.current = {
       boat:
         bp && Number.isFinite(bp.x_m) && Number.isFinite(bp.y_m) && Number.isFinite(bp.yaw_deg)

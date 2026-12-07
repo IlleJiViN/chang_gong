@@ -895,6 +895,150 @@ class AprilTag25h9Test(unittest.TestCase):
         self.assertIs(frame2, valid)
         self.assertIsNone(err2)
 
+    def test_global_world_map_kinematic_prediction_retains_velocity_and_accel_and_resets_on_observation(self):
+        from vision.world_map import GlobalWorldMap
+
+        wmap = GlobalWorldMap(
+            tank_radius_m=0.60,
+            anchor_world_xy={1: (0.65, 0.0), 2: (-0.65, 0.0), 3: (0.0, -0.65), 4: (0.0, 0.65)},
+        )
+
+        # Accelerating boat + moving target observed over 3 frames (constant accel a_x = +0.4 m/s^2)
+        # x(0)=0.0, x(0.5)=0.05 -> v~0.10, x(1.0)=0.20 -> v~0.30, a_x > 0
+        wmap.update(
+            0.0,
+            visible_anchors=[1, 4],
+            boat_obs={"x_m": 0.0, "y_m": 0.0, "yaw_deg": 0.0},
+            target_obs={"x_m": 0.20, "y_m": 0.10},
+            target_conf=0.82,
+            projection_valid=True,
+        )
+        wmap.update(
+            0.5,
+            visible_anchors=[1, 4],
+            boat_obs={"x_m": 0.05, "y_m": 0.0, "yaw_deg": 5.0},
+            target_obs={"x_m": 0.25, "y_m": 0.10},
+            target_conf=0.84,
+            projection_valid=True,
+        )
+        snap_obs = wmap.update(
+            1.0,
+            visible_anchors=[2, 3],
+            boat_obs={"x_m": 0.20, "y_m": 0.0, "yaw_deg": 15.0},
+            target_obs={"x_m": 0.32, "y_m": 0.10},
+            target_conf=0.86,
+            projection_valid=True,
+        )
+        self.assertEqual(snap_obs["coverage_pct"], 100)
+        self.assertEqual(snap_obs["mapped_anchors"], [1, 2, 3, 4])
+        self.assertTrue(snap_obs["boat"]["observed"])
+        self.assertEqual(snap_obs["boat"]["x_m"], 0.20)
+        self.assertGreater(snap_obs["boat"]["vx_mps"], 0.15)
+        self.assertGreater(snap_obs["boat"]["ax_mps2"], 0.05)
+        self.assertGreater(snap_obs["target"]["vx_mps"], 0.05)
+
+        retained_ax = snap_obs["boat"]["last_obs_ax_mps2"]
+        retained_vx = snap_obs["boat"]["last_obs_vx_mps"]
+
+        # Sweep camera away (nothing observed) -> predicted via p + v*dt + 0.5*a*dt^2, retaining acceleration
+        snap_pred1 = wmap.update(
+            1.4,
+            visible_anchors=[],
+            boat_obs=None,
+            target_obs=None,
+            projection_valid=False,
+        )
+        self.assertFalse(snap_pred1["boat"]["observed"])
+        self.assertEqual(snap_pred1["boat"]["source"], "predicted")
+        self.assertEqual(snap_pred1["boat"]["last_obs_ax_mps2"], retained_ax)
+        self.assertEqual(snap_pred1["boat"]["last_obs_vx_mps"], retained_vx)
+        self.assertGreater(snap_pred1["boat"]["x_m"], 0.20)
+        self.assertGreater(snap_pred1["boat"]["yaw_deg"], 15.0)
+        self.assertFalse(snap_pred1["target"]["observed"])
+        self.assertGreater(snap_pred1["target"]["x_m"], 0.32)
+
+        # Continued prediction clamps cleanly to circular tank wall (r <= 0.60 m)
+        snap_wall = snap_pred1
+        for k in range(1, 12):
+            snap_wall = wmap.update(
+                1.4 + k * 0.4,
+                visible_anchors=[],
+                boat_obs=None,
+                target_obs=None,
+                projection_valid=False,
+            )
+        self.assertLessEqual(
+            math.hypot(snap_wall["boat"]["x_m"], snap_wall["boat"]["y_m"]),
+            0.6001,
+        )
+
+        # Next real observation snaps immediately back to measured world coordinate
+        snap_reobs = wmap.update(
+            6.5,
+            visible_anchors=[1],
+            boat_obs={"x_m": -0.15, "y_m": 0.22, "yaw_deg": -45.0},
+            target_obs={"x_m": 0.11, "y_m": -0.18},
+            target_conf=0.90,
+            projection_valid=True,
+        )
+        self.assertTrue(snap_reobs["boat"]["observed"])
+        self.assertEqual(snap_reobs["boat"]["x_m"], -0.15)
+        self.assertEqual(snap_reobs["boat"]["y_m"], 0.22)
+        self.assertEqual(snap_reobs["boat"]["yaw_deg"], -45.0)
+        self.assertTrue(snap_reobs["target"]["observed"])
+        self.assertEqual(snap_reobs["target"]["x_m"], 0.11)
+
+    def test_pantilt_patrol_sweeps_cardinal_waypoints_within_pan_min_65(self):
+        import threading
+        import time
+
+        from camera_stream import _PanTiltTracker
+        from server.bridge import Application, make_server
+
+        app = Application({"PANTILT_MODE": "mock"})
+        httpd = make_server(app, port=0)
+        port = httpd.server_address[1]
+        server_thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        server_thread.start()
+        tracker = _PanTiltTracker(
+            api_url=f"http://127.0.0.1:{port}/api/vision",
+            target_id=0,
+            enabled=False,
+            patrol_enabled=True,
+            patrol_dwell_s=0.05,
+        )
+        try:
+            seen_poses: set[tuple[float, float]] = set()
+            seen_sectors: set[str] = set()
+            deadline = time.monotonic() + 5.0
+            snap = tracker.snapshot()
+            while time.monotonic() < deadline:
+                snap = tracker.snapshot()
+                self.assertGreaterEqual(snap["pan_deg"], 65.0)
+                if snap["connected"] and snap["commands_sent"] >= 1:
+                    seen_poses.add((snap["pan_deg"], snap["tilt_deg"]))
+                    if snap.get("patrol_sector"):
+                        seen_sectors.add(str(snap["patrol_sector"]))
+                if len(seen_sectors) >= 2 and len(seen_poses) >= 3:
+                    break
+                time.sleep(0.08)
+
+            self.assertTrue(snap["patrol_enabled"])
+            self.assertEqual(snap["state"], "patrolling")
+            self.assertGreaterEqual(len(seen_sectors), 2)
+            self.assertGreaterEqual(len(seen_poses), 3)
+            self.assertGreaterEqual(min(p for p, _ in seen_poses), 65.0)
+
+            # Switching to single-tag chase cleanly disables patrol
+            chase_snap = tracker.configure(enabled=True)
+            self.assertFalse(chase_snap["patrol_enabled"])
+            self.assertTrue(chase_snap["enabled"])
+        finally:
+            tracker.stop()
+            httpd.shutdown()
+            httpd.server_close()
+            app.close()
+
 
 if __name__ == "__main__":
     unittest.main()

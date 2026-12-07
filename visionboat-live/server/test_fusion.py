@@ -107,6 +107,30 @@ class PoseFusionTests(unittest.TestCase):
         self.assertAlmostEqual(recovered['pose']['x_m'], 0.25)
         self.assertAlmostEqual(recovered['pose']['yaw_deg'], 15.0)
 
+    def test_kinematic_hold_predicts_boat_and_target_without_imu_until_reobserved(self):
+        fusion = PoseFusion(imu_fallback_ms=0, target_hold_ms=30000, kinematic_hold_ms=30000)
+        fusion.observe_vision(pose(0.0, 0.0, 0.0), {'x_m': 0.10, 'y_m': 0.20}, 1000, 1005)
+        fusion.observe_vision(pose(0.05, 0.0, 10.0), {'x_m': 0.12, 'y_m': 0.20}, 1100, 1105)
+        fusion.observe_vision(pose(0.12, 0.0, 22.0), {'x_m': 0.15, 'y_m': 0.20}, 1200, 1205)
+
+        # Camera loses both boat and target with no IMU streaming -> retains velocity+accel prediction
+        fusion.observe_vision(None, None, 1300, 1305)
+        pred = fusion.snapshot(1700)
+        self.assertEqual(pred['source'], 'imu_fallback')
+        self.assertIsNotNone(pred['pose'])
+        self.assertGreater(pred['pose']['x_m'], 0.12)
+        self.assertGreater(pred['pose']['yaw_deg'], 22.0)
+        self.assertIsNotNone(pred['target'])
+        self.assertGreater(pred['target']['x_m'], 0.15)
+
+        # Next real observation re-anchors cleanly
+        fusion.observe_vision(pose(-0.08, 0.14, -30.0), {'x_m': -0.20, 'y_m': 0.05}, 1800, 1805)
+        reobs = fusion.snapshot(1805)
+        self.assertEqual(reobs['source'], 'camera')
+        self.assertAlmostEqual(reobs['pose']['x_m'], -0.08)
+        self.assertAlmostEqual(reobs['pose']['yaw_deg'], -30.0)
+        self.assertAlmostEqual(reobs['target']['x_m'], -0.20)
+
 
 if __name__ == '__main__':
     unittest.main()

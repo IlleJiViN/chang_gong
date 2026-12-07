@@ -139,9 +139,16 @@ class DriveTelemetry:
         gyro_z_sign = _setting(env, 'VISIONBOAT_GYRO_Z_SIGN', 1, -1, 1)
         if gyro_z_sign not in (-1, 1):
             raise ValueError('VISIONBOAT_GYRO_Z_SIGN must be -1 or 1')
-        imu_fallback_ms = _setting(env, 'VISIONBOAT_IMU_FALLBACK_MS', 5000, 0, 60000)
+        imu_fallback_ms = _setting(env, 'VISIONBOAT_IMU_FALLBACK_MS', 60000, 0, 300000)
+        target_hold_ms = _setting(env, 'VISIONBOAT_TARGET_HOLD_MS', 60000, 0, 300000)
+        kinematic_hold_ms = _setting(env, 'VISIONBOAT_KINEMATIC_HOLD_MS', 0, 0, 300000)
 
-        self.fusion = PoseFusion(gyro_z_sign=int(gyro_z_sign), imu_fallback_ms=imu_fallback_ms)
+        self.fusion = PoseFusion(
+            gyro_z_sign=int(gyro_z_sign),
+            imu_fallback_ms=imu_fallback_ms,
+            target_hold_ms=target_hold_ms,
+            kinematic_hold_ms=kinematic_hold_ms,
+        )
         self.run_id = uuid4().hex[:12]
         self.archive = CsvArchive(env.get('VISIONBOAT_LOG_DIR'), self.run_id)
         self.lock = threading.Lock()
