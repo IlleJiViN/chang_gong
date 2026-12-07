@@ -19,13 +19,16 @@ export VISIONBOAT_CAMERA_PORT="${VISIONBOAT_CAMERA_PORT:-8795}"
 export VISIONBOAT_IMU_FALLBACK_MS="${VISIONBOAT_IMU_FALLBACK_MS:-60000}"
 export VISIONBOAT_KINEMATIC_HOLD_MS="${VISIONBOAT_KINEMATIC_HOLD_MS:-60000}"
 export VISIONBOAT_TARGET_HOLD_MS="${VISIONBOAT_TARGET_HOLD_MS:-60000}"
+export VISIONBOAT_STATIC_TARGET="${VISIONBOAT_STATIC_TARGET:-1}"
+export VISIONBOAT_AUTO_GYRO_BIAS="${VISIONBOAT_AUTO_GYRO_BIAS:-1}"
 
 CAMERA_DEVICE="${VISIONBOAT_CAMERA_DEVICE:-auto}"
 VISION_MODEL="${VISIONBOAT_MODEL:-rescue-yolo}"
 VISION_CONF="${VISIONBOAT_CONF:-0.35}"
 CAMERA_ROTATE="${VISIONBOAT_CAMERA_ROTATE:-90}"
 TRACK_TAG="${VISIONBOAT_TRACK_TAG:-0}"
-VISIONBOAT_PATROL="${VISIONBOAT_PATROL:-1}"
+VISIONBOAT_PATROL="${VISIONBOAT_PATROL:-0}"
+VISIONBOAT_SCAN_ONCE="${VISIONBOAT_SCAN_ONCE:-1}"
 
 if [[ "${BOAT_API_MODE}" == "esp32" ]]; then
   if [[ -z "${BOAT_API_KEY}" || "${BOAT_API_KEY}" == "change-me-to-match-esp32-secrets-h" ]]; then
@@ -49,9 +52,17 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 if ! curl -fsS --noproxy '*' "http://127.0.0.1:${VISIONBOAT_CAMERA_PORT}/camera/status" >/dev/null 2>&1; then
-  PATROL_ARG=()
+  EXTRA_ARGS=()
   if [[ "${VISIONBOAT_PATROL}" == "1" || "${VISIONBOAT_PATROL}" == "true" ]]; then
-    PATROL_ARG+=(--patrol)
+    EXTRA_ARGS+=(--patrol)
+  elif [[ "${VISIONBOAT_SCAN_ONCE}" == "1" || "${VISIONBOAT_SCAN_ONCE}" == "true" ]]; then
+    EXTRA_ARGS+=(--scan-once)
+  fi
+  if [[ -n "${VISIONBOAT_FIXED_TAG_MM:-}" ]]; then
+    EXTRA_ARGS+=(--fixed-tag-mm "${VISIONBOAT_FIXED_TAG_MM}")
+  fi
+  if [[ -n "${VISIONBOAT_BOAT_TAG_MM:-}" ]]; then
+    EXTRA_ARGS+=(--boat-tag-mm "${VISIONBOAT_BOAT_TAG_MM}")
   fi
   .venv/bin/python -u vision/camera_stream.py \
     --camera "${CAMERA_DEVICE}" \
@@ -61,7 +72,7 @@ if ! curl -fsS --noproxy '*' "http://127.0.0.1:${VISIONBOAT_CAMERA_PORT}/camera/
     --rotate "${CAMERA_ROTATE}" \
     --recal-interval 0.25 \
     --track-tag "${TRACK_TAG}" \
-    "${PATROL_ARG[@]}" \
+    "${EXTRA_ARGS[@]}" \
     --api-url "http://127.0.0.1:${VISIONBOAT_API_PORT}/api/vision" &
   CAM_PID=$!
 fi

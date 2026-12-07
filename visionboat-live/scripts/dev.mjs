@@ -16,6 +16,8 @@ const commands = [
       VISIONBOAT_IMU_FALLBACK_MS: process.env.VISIONBOAT_IMU_FALLBACK_MS || '60000',
       VISIONBOAT_KINEMATIC_HOLD_MS: process.env.VISIONBOAT_KINEMATIC_HOLD_MS || '60000',
       VISIONBOAT_TARGET_HOLD_MS: process.env.VISIONBOAT_TARGET_HOLD_MS || '60000',
+      VISIONBOAT_STATIC_TARGET: process.env.VISIONBOAT_STATIC_TARGET || '1',
+      VISIONBOAT_AUTO_GYRO_BIAS: process.env.VISIONBOAT_AUTO_GYRO_BIAS || '1',
       VISIONBOAT_LOG_DIR: process.env.VISIONBOAT_LOG_DIR || resolve(cwd, 'logs'),
     }],
   [process.execPath, ['node_modules/vite/bin/vite.js', ...(process.argv.includes('--preview') ? ['preview'] : [])], process.env],

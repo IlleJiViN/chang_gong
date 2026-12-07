@@ -1117,6 +1117,173 @@ class AprilTag25h9Test(unittest.TestCase):
         self.assertAlmostEqual(cal4["camera_pose"]["z_m"], cal0["camera_pose"]["z_m"], delta=1e-4)
         self.assertGreater(abs(cal4["camera_pose"]["pan_deg"] - cal1["camera_pose"]["pan_deg"]), 5.0)
 
+    def test_pose_graph_recovers_asymmetric_inward_tags_fixed_mount_and_servo_kinematics(self):
+        from vision.boat_vision import BoatVision, default_cardinal_calibration
+        from vision.pose_graph import ScanFrame, StaticMapBuilder, tag_corners_from_pose
+
+        cal = default_cardinal_calibration(frame_size_px=(640, 480), fixed_tag_size_m=0.08, boat_tag_size_m=0.06)
+        # Asymmetric inward placement (NOT at default 0.5203m, each tag rotated arbitrarily)
+        gt_centers = {
+            1: (0.44, 0.00, math.radians(32.0)),
+            2: (-0.42, 0.00, math.radians(-68.0)),
+            3: (0.00, -0.41, math.radians(115.0)),
+            4: (0.00, 0.45, math.radians(-18.0)),
+        }
+        gt_tags = {
+            tid: tag_corners_from_pose(cx, cy, yaw, 0.08, -0.21)
+            for tid, (cx, cy, yaw) in gt_centers.items()
+        }
+        cam_pos = np.array([0.55, -0.35, 0.78], dtype=np.float64)
+        victim_world = np.array([0.18, -0.14, 0.0], dtype=np.float64)
+
+        # Base orientation looking toward center (pan=90, tilt=90)
+        fwd0 = np.array([0.0, 0.0, -0.21]) - cam_pos
+        fwd0 /= np.linalg.norm(fwd0)
+        right0 = np.cross(fwd0, np.array([0.0, 0.0, 1.0]))
+        right0 /= np.linalg.norm(right0)
+        down0 = np.cross(fwd0, right0)
+        base_wfc = np.column_stack([right0, down0, fwd0])
+
+        def wfc_for_gimbal(pan_deg: float, tilt_deg: float) -> np.ndarray:
+            rz, _ = cv2.Rodrigues(np.array([0.0, 0.0, math.radians(pan_deg - 90.0)], dtype=np.float64))
+            rx, _ = cv2.Rodrigues(np.array([math.radians(tilt_deg - 90.0), 0.0, 0.0], dtype=np.float64))
+            return rz @ base_wfc @ rx
+
+        def proj_pts(pts3: np.ndarray, wfc: np.ndarray) -> np.ndarray:
+            r_c_w = wfc.T
+            t_c_w = -r_c_w @ cam_pos
+            rv, _ = cv2.Rodrigues(r_c_w)
+            out, _ = cv2.projectPoints(np.asarray(pts3, dtype=np.float64), rv, t_c_w, cal.camera_matrix, cal.dist_coeffs)
+            return out.reshape(-1, 2)
+
+        def visible_subset(wfc: np.ndarray) -> tuple[dict[int, np.ndarray], tuple[float, float] | None]:
+            tags_seen: dict[int, np.ndarray] = {}
+            for tid, pts in gt_tags.items():
+                uv = proj_pts(pts, wfc)
+                if np.all((uv[:, 0] >= 5) & (uv[:, 0] <= 635) & (uv[:, 1] >= 5) & (uv[:, 1] <= 475)):
+                    tags_seen[tid] = uv
+            v_uv = proj_pts(victim_world.reshape(1, 3), wfc).reshape(2)
+            t_px = (float(v_uv[0]), float(v_uv[1])) if (5 <= v_uv[0] <= 635 and 5 <= v_uv[1] <= 475) else None
+            return tags_seen, t_px
+
+        builder = StaticMapBuilder(
+            cal.camera_matrix,
+            cal.dist_coeffs,
+            fixed_tag_size_m=0.08,
+            water_z_m=0.0,
+            floor_z_m=-0.21,
+            expected_tag_ids=(1, 2, 3, 4),
+            tank_radius_m=0.60,
+        )
+        # Sweep gimbal across pan [70..120] and tilt [76..108] to collect co-visible & victim frames.
+        gimbal_sweep = [
+            (72.0, 82.0), (76.0, 90.0), (80.0, 98.0), (86.0, 84.0),
+            (90.0, 90.0), (94.0, 96.0), (100.0, 82.0), (104.0, 90.0),
+            (108.0, 98.0), (112.0, 88.0), (90.0, 78.0), (90.0, 102.0),
+            (84.0, 92.0), (96.0, 88.0),
+        ]
+        for pan_d, tilt_d in gimbal_sweep:
+            wfc = wfc_for_gimbal(pan_d, tilt_d)
+            tags_seen, t_px = visible_subset(wfc)
+            builder.add_frame(ScanFrame(pan_deg=pan_d, tilt_deg=tilt_d, tag_corners=tags_seen, target_px=t_px))
+
+        frozen = builder.build()
+        self.assertIsNotNone(frozen)
+        assert frozen is not None
+        self.assertLess(frozen.rms_px, 1.5)
+        self.assertEqual(sorted(frozen.mapped_ids), [1, 2, 3, 4])
+        self.assertLess(float(np.linalg.norm(frozen.mount_center - cam_pos)), 0.03)
+        for tid, (gx, gy, _gyaw) in gt_centers.items():
+            rx, ry = frozen.tag_centers_xy[tid]
+            self.assertLess(math.hypot(rx - gx, ry - gy), 0.025, f"tag {tid} error too large")
+
+        self.assertIsNotNone(frozen.target_xy)
+        assert frozen.target_xy is not None
+        self.assertLess(math.hypot(frozen.target_xy[0] - 0.18, frozen.target_xy[1] - (-0.14)), 0.02)
+
+        self.assertIsNotNone(frozen.servo_kinematics)
+        assert frozen.servo_kinematics is not None
+        wfc_unseen_gt = wfc_for_gimbal(98.5, 93.5)
+        wfc_unseen_pred = frozen.servo_kinematics.predict_wfc(98.5, 93.5)
+        rot_err_deg = BoatVision._rotation_angle_deg(wfc_unseen_gt, wfc_unseen_pred)
+        self.assertLess(rot_err_deg, 1.0)
+
+        # Freeze BoatVision and verify immutable mount/tags + 0-anchor boat tracking via ServoKinematics
+        vision = BoatVision(cal, recalibrate_interval_s=0.25, static_mount=True)
+        vision.apply_frozen_map(frozen)
+        half_b = cal.boat_tag_size_m / 2
+        boat_world = np.array([
+            [-0.12 - half_b, 0.15 + half_b, 0.0],
+            [-0.12 + half_b, 0.15 + half_b, 0.0],
+            [-0.12 + half_b, 0.15 - half_b, 0.0],
+            [-0.12 - half_b, 0.15 - half_b, 0.0],
+        ])
+        boat_px = proj_pts(boat_world, wfc_unseen_gt)
+        # 0 floor tags visible! Only boat ID 0 visible + servo gimbal angles
+        est = vision.estimate_frame({0: boat_px}, now_s=5.0, servo_pan_deg=98.5, servo_tilt_deg=93.5)
+        self.assertTrue(est["calibration"]["map_frozen"])
+        self.assertEqual(est["calibration"]["update_mode"], "servo_kinematics")
+        self.assertIsNotNone(est["boat"])
+        self.assertAlmostEqual(est["boat"]["x_m"], -0.12, delta=0.025)
+        self.assertAlmostEqual(est["boat"]["y_m"], 0.15, delta=0.025)
+        self.assertEqual(est["calibration"]["cam_xyz"], [round(float(v), 3) for v in frozen.mount_center])
+
+    def test_stale_projection_rejected_when_visible_anchor_fails_calibration(self):
+        from vision.camera_stream import compute_projection_valid
+
+        stale_cal = {
+            "calibrated": True,
+            "mount_fixed": True,
+            "map_frozen": False,
+            "update_mode": "stale",
+            "reproj_px": 7.2,  # old RMS from previous anchor
+        }
+        # Anchor #2 is visible, servo moved 42 deg, but calibration failed (count did not increment) -> MUST REJECT!
+        self.assertFalse(
+            compute_projection_valid(
+                stale_cal,
+                visible_anchor_ids=[2],
+                cal_updated_this_frame=False,
+                servo_delta_deg=42.0,
+                servo_moving=False,
+            )
+        )
+        # When frozen servo kinematics is active and servo stopped moving -> ALLOW!
+        frozen_kin_cal = {
+            "calibrated": True,
+            "mount_fixed": True,
+            "map_frozen": True,
+            "update_mode": "servo_kinematics",
+            "reproj_px": None,
+        }
+        self.assertTrue(
+            compute_projection_valid(
+                frozen_kin_cal,
+                visible_anchor_ids=[],
+                cal_updated_this_frame=False,
+                servo_delta_deg=15.0,
+                servo_moving=False,
+            )
+        )
+
+    def test_world_map_drag_damping_and_static_victim(self):
+        from vision.world_map import GlobalWorldMap
+
+        wmap = GlobalWorldMap(tank_radius_m=0.60, drag_tau_s=0.55, target_static=True)
+        wmap.update(0.0, visible_anchors=[1, 3], boat_obs={"x_m": 0.0, "y_m": 0.0, "yaw_deg": 0.0}, target_obs={"x_m": 0.25, "y_m": 0.10})
+        wmap.update(0.2, visible_anchors=[1, 3], boat_obs={"x_m": 0.08, "y_m": 0.0, "yaw_deg": 0.0}, target_obs={"x_m": 0.26, "y_m": 0.10})
+        # Outlier victim jump (+0.25m in 1 frame) should be rejected when target_static=True
+        snap_outlier = wmap.update(0.4, visible_anchors=[1, 3], boat_obs={"x_m": 0.16, "y_m": 0.0, "yaw_deg": 0.0}, target_obs={"x_m": 0.50, "y_m": 0.10})
+        self.assertLess(snap_outlier["target"]["x_m"], 0.30)
+
+        # Predict 6 seconds with no observations -> velocity damps to 0, position stays bounded well before wall
+        snap = snap_outlier
+        for k in range(1, 15):
+            snap = wmap.update(0.4 + k * 0.4, visible_anchors=[], boat_obs=None, target_obs=None, projection_valid=False)
+        self.assertLess(snap["boat"]["speed_mps"], 0.01)
+        self.assertLess(snap["boat"]["x_m"], 0.50)
+        self.assertEqual(snap["target"]["vx_mps"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

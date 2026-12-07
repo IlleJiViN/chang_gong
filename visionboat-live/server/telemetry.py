@@ -142,12 +142,16 @@ class DriveTelemetry:
         imu_fallback_ms = _setting(env, 'VISIONBOAT_IMU_FALLBACK_MS', 60000, 0, 300000)
         target_hold_ms = _setting(env, 'VISIONBOAT_TARGET_HOLD_MS', 60000, 0, 300000)
         kinematic_hold_ms = _setting(env, 'VISIONBOAT_KINEMATIC_HOLD_MS', 0, 0, 300000)
+        static_target = str(env.get('VISIONBOAT_STATIC_TARGET', '0')).lower() in ('1', 'true', 'yes')
+        auto_gyro_bias = str(env.get('VISIONBOAT_AUTO_GYRO_BIAS', '0')).lower() in ('1', 'true', 'yes')
 
         self.fusion = PoseFusion(
             gyro_z_sign=int(gyro_z_sign),
             imu_fallback_ms=imu_fallback_ms,
             target_hold_ms=target_hold_ms,
             kinematic_hold_ms=kinematic_hold_ms,
+            static_target=static_target,
+            auto_gyro_bias=auto_gyro_bias,
         )
         self.run_id = uuid4().hex[:12]
         self.archive = CsvArchive(env.get('VISIONBOAT_LOG_DIR'), self.run_id)
@@ -177,6 +181,7 @@ class DriveTelemetry:
             self.episode += 1
             self.session, self.started_ms = session, received_ms
             self.last_seq, self.pending = None, None
+            self.fusion.observe_control(0, 0.0, received_ms)
             self._output_event(received_ms, {'throttle_pct': 0, 'steering': 0}, 'armed')
 
     def _disarm(self):
@@ -187,11 +192,13 @@ class DriveTelemetry:
         with self.lock:
             reason = 'requested' if self.session else (self.outputs[-1][3] if self.outputs else None)
             self._disarm()
+            self.fusion.observe_control(0, 0.0, received_ms)
             self._output_event(received_ms, {'throttle_pct': 0, 'steering': 0}, 'stopped', reason)
 
     def on_link_loss(self):
         with self.lock:
             self._disarm()
+            self.fusion.observe_control(0, 0.0, self.clock())
             self._output_event(self.clock(), None, None)
             self.imu = self.mag = None
 
@@ -203,7 +210,10 @@ class DriveTelemetry:
                 self._disarm()
             elif status['last_seq'] != self.last_seq:
                 self.pending = None
-            self._output_event(received_ms, status['output'], status['state'], status['stop_reason'])
+            out = status.get('output')
+            if isinstance(out, dict) and 'throttle_pct' in out and 'steering' in out:
+                self.fusion.observe_control(out['throttle_pct'], out['steering'], received_ms)
+            self._output_event(received_ms, out, status['state'], status['stop_reason'])
             if imu is None:
                 self.imu = self.mag = None
                 return
@@ -239,7 +249,9 @@ class DriveTelemetry:
             if payload['session_id'] != self.session:
                 return
             self.last_seq = reply['seq']
-            self._output_event(received_ms, reply['output'], 'armed')
+            out = reply['output']
+            self.fusion.observe_control(out['throttle_pct'], out['steering'], received_ms)
+            self._output_event(received_ms, out, 'armed')
             if candidate is not None:
                 before, sent_ms = candidate
                 self.pending = (before, sent_ms, received_ms, reply)

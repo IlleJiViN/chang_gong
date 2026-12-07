@@ -54,19 +54,31 @@ class _EntityState:
     last_step_s: float = 0.0
     obs_count: int = 1
     det_conf: float | None = None
+    pos_sigma_m: float = 0.015
+    outlier_streak: int = 0
+    outlier_x_m: float = 0.0
+    outlier_y_m: float = 0.0
 
 
 class GlobalWorldMap:
-    """Thread-safe world coordinate map fusing live detections with kinematic prediction."""
+    """Thread-safe world coordinate map fusing live detections with drag-damped kinematic prediction."""
 
     def __init__(
         self,
         *,
         tank_radius_m: float = 0.60,
         anchor_world_xy: dict[int, tuple[float, float]] | None = None,
+        drag_tau_s: float = 0.55,
+        yaw_drag_tau_s: float = 0.35,
+        target_static: bool = False,
     ) -> None:
         self._lock = threading.Lock()
         self._tank_radius_m = float(tank_radius_m)
+        self._drag_tau_s = max(0.05, float(drag_tau_s))
+        self._yaw_drag_tau_s = max(0.05, float(yaw_drag_tau_s))
+        self._target_static = bool(target_static)
+        self._map_frozen = False
+        self._frozen_rms_px: float | None = None
         self._anchor_world_xy: dict[int, tuple[float, float]] = (
             {int(k): (float(v[0]), float(v[1])) for k, v in anchor_world_xy.items()}
             if anchor_world_xy
@@ -95,7 +107,56 @@ class GlobalWorldMap:
         with self._lock:
             self._boat = None
             self._target = None
+            self._map_frozen = False
+            self._frozen_rms_px = None
             self._reset_anchors_locked()
+
+    def set_frozen_static_map(self, frozen_map) -> None:
+        """Apply calibrated static tag coordinates and optional static victim from Pose-Graph build."""
+        now_s = time.monotonic()
+        with self._lock:
+            self._map_frozen = True
+            self._frozen_rms_px = float(frozen_map.rms_px)
+            self._anchor_world_xy = {
+                int(tid): (float(xy[0]), float(xy[1]))
+                for tid, xy in frozen_map.tag_centers_xy.items()
+            }
+            for tid, xy in self._anchor_world_xy.items():
+                entry = self._anchors.get(tid)
+                if entry is None:
+                    entry = {
+                        "id": tid,
+                        "label": ANCHOR_LABELS.get(tid, f"Tag {tid}"),
+                        "visible": False,
+                        "last_seen_s": now_s,
+                        "seen_count": 1,
+                        "world_xy_m": [round(xy[0], 4), round(xy[1], 4)],
+                    }
+                    self._anchors[tid] = entry
+                else:
+                    entry["world_xy_m"] = [round(xy[0], 4), round(xy[1], 4)]
+                    if entry["last_seen_s"] is None:
+                        entry["last_seen_s"] = now_s
+                        entry["seen_count"] = max(1, int(entry["seen_count"]))
+            if frozen_map.target_xy is not None:
+                tx, ty = float(frozen_map.target_xy[0]), float(frozen_map.target_xy[1])
+                self._target = _EntityState(
+                    x_m=tx,
+                    y_m=ty,
+                    last_obs_x_m=tx,
+                    last_obs_y_m=ty,
+                    observed=True,
+                    last_seen_s=now_s,
+                    last_step_s=now_s,
+                    obs_count=max(3, self._target.obs_count if self._target else 3),
+                    det_conf=self._target.det_conf if self._target else None,
+                    pos_sigma_m=0.015,
+                )
+
+    def unfreeze_static_map(self) -> None:
+        with self._lock:
+            self._map_frozen = False
+            self._frozen_rms_px = None
 
     @staticmethod
     def _is_valid_obs(obs: dict | None, *, require_yaw: bool) -> bool:
@@ -141,6 +202,8 @@ class GlobalWorldMap:
         pos_ema: float = 1.0,
         snap_dist_m: float = 0.04,
         det_conf: float | None = None,
+        is_static: bool = False,
+        drag_tau_s: float = 0.55,
     ) -> _EntityState | None:
         if obs is not None and self._is_valid_obs(obs, require_yaw=has_yaw):
             ox = float(obs["x_m"])
@@ -159,6 +222,42 @@ class GlobalWorldMap:
                     last_step_s=now_s,
                     obs_count=1,
                     det_conf=det_conf,
+                    pos_sigma_m=0.015,
+                )
+
+            if is_static:
+                jump = math.hypot(ox - state.x_m, oy - state.y_m)
+                if jump > 0.12 and state.obs_count >= 2:
+                    if state.outlier_streak > 0 and math.hypot(ox - state.outlier_x_m, oy - state.outlier_y_m) <= 0.06:
+                        streak = state.outlier_streak + 1
+                    else:
+                        streak = 1
+                    if streak < 3:
+                        state.outlier_streak = streak
+                        state.outlier_x_m = ox
+                        state.outlier_y_m = oy
+                        state.observed = False
+                        state.last_step_s = now_s
+                        return state
+                disp_x = 0.25 * ox + 0.75 * state.x_m
+                disp_y = 0.25 * oy + 0.75 * state.y_m
+                return _EntityState(
+                    x_m=disp_x,
+                    y_m=disp_y,
+                    yaw_deg=0.0,
+                    vx_mps=0.0,
+                    vy_mps=0.0,
+                    ax_mps2=0.0,
+                    ay_mps2=0.0,
+                    last_obs_x_m=ox,
+                    last_obs_y_m=oy,
+                    last_obs_yaw_deg=0.0,
+                    observed=True,
+                    last_seen_s=now_s,
+                    last_step_s=now_s,
+                    obs_count=state.obs_count + 1,
+                    det_conf=det_conf if det_conf is not None else state.det_conf,
+                    pos_sigma_m=max(0.012, min(0.04, state.pos_sigma_m * 0.85)),
                 )
 
             dt = now_s - state.last_seen_s
@@ -240,35 +339,48 @@ class GlobalWorldMap:
                 last_step_s=now_s,
                 obs_count=new_obs_count,
                 det_conf=det_conf if det_conf is not None else state.det_conf,
+                pos_sigma_m=0.015,
             )
 
         if state is None:
             return None
 
-        # Keep last observed acceleration state while stepping kinematic prediction until next real fix.
         state.observed = False
         dt = max(0.0, min(0.5, now_s - state.last_step_s))
         if dt > 0.0:
-            x_next = state.x_m + state.vx_mps * dt + 0.5 * state.ax_mps2 * dt * dt
-            y_next = state.y_m + state.vy_mps * dt + 0.5 * state.ay_mps2 * dt * dt
-            vx_next, vy_next = _clamp_norm(
-                state.vx_mps + state.ax_mps2 * dt,
-                state.vy_mps + state.ay_mps2 * dt,
-                max_speed,
-            )
-            x_next, y_next, vx_next, vy_next = self._clamp_wall(x_next, y_next, vx_next, vy_next)
-            state.x_m = x_next
-            state.y_m = y_next
-            state.vx_mps = vx_next
-            state.vy_mps = vy_next
-            if has_yaw:
-                state.yaw_deg = _wrap_deg(
-                    state.yaw_deg + state.yaw_rate_dps * dt + 0.5 * state.yaw_accel_dps2 * dt * dt
-                )
-                state.yaw_rate_dps = max(
-                    -360.0,
-                    min(360.0, state.yaw_rate_dps + state.yaw_accel_dps2 * dt),
-                )
+            if is_static:
+                state.vx_mps = 0.0
+                state.vy_mps = 0.0
+                state.ax_mps2 = 0.0
+                state.ay_mps2 = 0.0
+                state.pos_sigma_m = min(0.06, state.pos_sigma_m + 0.002 * dt)
+            else:
+                decay = math.exp(-dt / max(0.05, drag_tau_s))
+                vx_next = state.vx_mps * decay
+                vy_next = state.vy_mps * decay
+                if math.hypot(vx_next, vy_next) < 0.008:
+                    vx_next = 0.0
+                    vy_next = 0.0
+                x_next = state.x_m + 0.5 * (state.vx_mps + vx_next) * dt
+                y_next = state.y_m + 0.5 * (state.vy_mps + vy_next) * dt
+                vx_next, vy_next = _clamp_norm(vx_next, vy_next, max_speed)
+                x_next, y_next, vx_next, vy_next = self._clamp_wall(x_next, y_next, vx_next, vy_next)
+                state.ax_mps2 = (vx_next - state.vx_mps) / dt
+                state.ay_mps2 = (vy_next - state.vy_mps) / dt
+                state.x_m = x_next
+                state.y_m = y_next
+                state.vx_mps = vx_next
+                state.vy_mps = vy_next
+                speed_now = math.hypot(vx_next, vy_next)
+                state.pos_sigma_m = min(0.60, math.hypot(state.pos_sigma_m, (0.10 + 0.35 * speed_now) * dt))
+                if has_yaw:
+                    y_decay = math.exp(-dt / self._yaw_drag_tau_s)
+                    rate_next = max(-360.0, min(360.0, state.yaw_rate_dps * y_decay))
+                    if abs(rate_next) < 1.0:
+                        rate_next = 0.0
+                    state.yaw_deg = _wrap_deg(state.yaw_deg + 0.5 * (state.yaw_rate_dps + rate_next) * dt)
+                    state.yaw_accel_dps2 = (rate_next - state.yaw_rate_dps) / dt
+                    state.yaw_rate_dps = rate_next
         state.last_step_s = now_s
         return state
 
@@ -302,6 +414,8 @@ class GlobalWorldMap:
                 vel_deadband=0.025,
                 accel_deadband=0.05,
                 pos_ema=1.0,
+                is_static=False,
+                drag_tau_s=self._drag_tau_s,
             )
             self._target = self._update_entity(
                 self._target,
@@ -315,6 +429,8 @@ class GlobalWorldMap:
                 pos_ema=0.55,
                 snap_dist_m=0.04,
                 det_conf=target_conf,
+                is_static=self._target_static or self._map_frozen,
+                drag_tau_s=0.45,
             )
             return self._snapshot_locked(now_s)
 
@@ -344,6 +460,7 @@ class GlobalWorldMap:
             "source": "observed" if state.observed else "predicted",
             "age_s": round(age_s, 2),
             "obs_count": state.obs_count,
+            "pos_sigma_m": round(state.pos_sigma_m, 4),
         }
         if has_yaw:
             payload["yaw_deg"] = round(state.yaw_deg, 2)
@@ -376,6 +493,8 @@ class GlobalWorldMap:
         total = max(1, len(self._anchors))
         return {
             "tank_radius_m": self._tank_radius_m,
+            "map_frozen": self._map_frozen,
+            "static_map_rms_px": round(self._frozen_rms_px, 2) if self._frozen_rms_px is not None else None,
             "mapped_anchors": mapped_anchors,
             "coverage_pct": round(100.0 * len(mapped_anchors) / total),
             "anchors": anchors_out,

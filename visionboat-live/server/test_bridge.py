@@ -678,5 +678,57 @@ class BoatWebTests(unittest.TestCase):
             mock.close()
 
 
+class AutopilotTests(unittest.TestCase):
+    def test_autopilot_approaches_coasts_and_stops_cleanly_without_overshoot(self):
+        from server.autopilot import AutopilotConfig, GuidanceState, compute_marine_guidance
+
+        # Pure guidance curve check: fast boat inside stop zone delays disengage until slowed;
+        # outside stop zone with high coastDistM cuts throttle cleanly (DECEL_COAST)
+        cfg = AutopilotConfig(stop_dist_m=0.24, drag_tau_s=0.55, latency_s=0.09)
+        coast_out = compute_marine_guidance(
+            {"x_m": 0.0, "y_m": 0.0, "yaw_deg": 0.0, "vx_mps": 0.22, "vy_mps": 0.0, "pose_source": "camera", "vision_age_ms": 20, "pos_sigma_m": 0.015},
+            {"x_m": 0.36, "y_m": 0.0},
+            1000.0,
+            GuidanceState(),
+            cfg,
+        )
+        # dist=0.36, stop_dist=0.24 => d_rem=0.12; d_coast=0.22*(0.64)=0.141 >= 0.12 - 0.03 => DECEL_COAST!
+        self.assertEqual(coast_out["phase"], "DECEL_COAST")
+        self.assertEqual(coast_out["throttle_pct"], 0)
+
+        # End-to-end server autopilot loop on Application + MockBoat
+        app = Application({"VISIONBOAT_STATIC_TARGET": "1"})
+        try:
+            now_ms = app.telemetry.clock()
+            app.handle("POST", "/api/vision", {"boat": {"x_m": -0.25, "y_m": 0.0, "yaw_deg": 0.0}, "target": {"x_m": 0.25, "y_m": 0.0}, "capture_age_ms": 10})
+            status = app.handle("POST", "/api/autopilot/start", {"stop_dist_m": 0.24})[1]
+            self.assertTrue(status["active"])
+            time.sleep(0.12)
+            # Boat has moved far enough that only cruise throttle was applied
+            boat_snap = app.boat.snapshot()
+            self.assertEqual(boat_snap["state"], "armed")
+            self.assertGreaterEqual(boat_snap["output"]["throttle_pct"], 70)
+
+            # Now simulate arrival within 0.24m standoff at near-zero speed -> autopilot disarms & stops cleanly!
+            app.handle("POST", "/api/vision", {"boat": {"x_m": 0.02, "y_m": 0.0, "yaw_deg": 0.0}, "target": {"x_m": 0.25, "y_m": 0.0}, "capture_age_ms": 10})
+            time.sleep(0.08)
+            app.handle("POST", "/api/vision", {"boat": {"x_m": 0.02, "y_m": 0.0, "yaw_deg": 0.0}, "target": {"x_m": 0.25, "y_m": 0.0}, "capture_age_ms": 10})
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                ap_snap = app.handle("GET", "/api/autopilot/status")[1]
+                if not ap_snap["active"]:
+                    break
+                app.handle("POST", "/api/vision", {"boat": {"x_m": 0.02, "y_m": 0.0, "yaw_deg": 0.0}, "target": {"x_m": 0.25, "y_m": 0.0}, "capture_age_ms": 10})
+                time.sleep(0.05)
+
+            ap_final = app.handle("GET", "/api/autopilot/status")[1]
+            self.assertFalse(ap_final["active"])
+            self.assertEqual(ap_final["phase"], "ARRIVED")
+            self.assertEqual(app.boat.snapshot()["state"], "stopped")
+            self.assertEqual(app.boat.snapshot()["output"]["throttle_pct"], 0)
+        finally:
+            app.close()
+
+
 if __name__ == '__main__':
     unittest.main()

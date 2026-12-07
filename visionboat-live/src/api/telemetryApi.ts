@@ -32,6 +32,8 @@ export interface LiveTelemetry {
   mode: 'mock' | 'esp32';
   source: PoseSource;
   pose: FusedPose | null;
+  velocity_xy_mps?: [number, number] | null;
+  pos_sigma_m?: number | null;
   raw_pose: CameraPose | null;
   target: PoolPoint | null;
   vision_age_ms: number | null;
@@ -106,11 +108,24 @@ export function parseTelemetry(value: unknown): LiveTelemetry {
   }
   if (mode !== 'mock' && mode !== 'esp32') throw new Error('알 수 없는 장치 모드');
   if (!Array.isArray(history)) throw new Error('경로 기록이 없습니다');
-  const recording = object(data.recording);
+    const velRaw = data.velocity_xy_mps;
+    const velocity_xy_mps: [number, number] | null =
+      Array.isArray(velRaw) &&
+      velRaw.length === 2 &&
+      typeof velRaw[0] === 'number' &&
+      Number.isFinite(velRaw[0]) &&
+      typeof velRaw[1] === 'number' &&
+      Number.isFinite(velRaw[1])
+        ? [velRaw[0], velRaw[1]]
+        : null;
+    const pos_sigma_m = nullable(data.pos_sigma_m);
+    const recording = object(data.recording);
   return {
     source,
     mode,
     pose: data.pose === null ? null : fusedPose(object(data.pose)),
+    velocity_xy_mps,
+    pos_sigma_m,
     raw_pose: data.raw_pose === null ? null : cameraPose(object(data.raw_pose)),
     target: data.target === null ? null : point(object(data.target)),
     vision_age_ms: age(data.vision_age_ms),

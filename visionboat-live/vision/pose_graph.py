@@ -1,0 +1,747 @@
+"""Pure-NumPy AprilTag Pose-Graph SLAM, fixed-mount bundle adjustment, and servo kinematics."""
+
+from __future__ import annotations
+
+import math
+from collections import deque
+from dataclasses import dataclass, field
+
+import cv2
+import numpy as np
+
+
+def _wrap_rad(rad: float) -> float:
+    return (rad + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def _circular_median_rad(angles: list[float]) -> float:
+    if len(angles) == 1:
+        return _wrap_rad(angles[0])
+    sin_m = float(np.median([math.sin(a) for a in angles]))
+    cos_m = float(np.median([math.cos(a) for a in angles]))
+    if math.hypot(sin_m, cos_m) < 1e-8:
+        return _wrap_rad(angles[0])
+    return math.atan2(sin_m, cos_m)
+
+
+def _rot_z(rad: float) -> np.ndarray:
+    c, s = math.cos(rad), math.sin(rad)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def _so3_project(mat: np.ndarray) -> np.ndarray:
+    u, _, vt = np.linalg.svd(mat)
+    d = 1.0 if float(np.linalg.det(u @ vt)) >= 0.0 else -1.0
+    return u @ np.diag([1.0, 1.0, d]) @ vt
+
+
+def tag_corners_from_pose(
+    cx: float,
+    cy: float,
+    yaw_rad: float,
+    size_m: float,
+    floor_z_m: float,
+) -> np.ndarray:
+    """Return [TL, TR, BR, BL] world (4, 3) corners for a flat horizontal tag."""
+    half = size_m * 0.5
+    c, s = math.cos(yaw_rad), math.sin(yaw_rad)
+    ux = np.array([c, s, 0.0], dtype=np.float64)
+    uy = np.array([-s, c, 0.0], dtype=np.float64)
+    center = np.array([cx, cy, floor_z_m], dtype=np.float64)
+    return np.vstack(
+        [
+            center - half * ux + half * uy,  # TL
+            center + half * ux + half * uy,  # TR
+            center + half * ux - half * uy,  # BR
+            center - half * ux - half * uy,  # BL
+        ]
+    )
+
+
+def wahba_rotation(
+    camera_center: np.ndarray,
+    world_pts: np.ndarray,
+    c_unit_rays: np.ndarray,
+) -> np.ndarray | None:
+    """Closed-form 3-DOF camera orientation (world_from_camera) around a fixed camera_center."""
+    diff = world_pts - camera_center
+    norms = np.linalg.norm(diff, axis=1, keepdims=True)
+    if (norms < 1e-6).any():
+        return None
+    w_unit = diff / norms
+    u_mat, _, vt_mat = np.linalg.svd(w_unit.T @ c_unit_rays)
+    d_sign = 1.0 if float(np.linalg.det(u_mat @ vt_mat)) >= 0.0 else -1.0
+    wfc = u_mat @ np.diag([1.0, 1.0, d_sign]) @ vt_mat
+    if not np.isfinite(wfc).all():
+        return None
+    if (diff @ wfc[:, 2] <= 0.0).any():
+        return None
+    return wfc
+
+
+@dataclass(frozen=True)
+class ScanFrame:
+    pan_deg: float
+    tilt_deg: float
+    tag_corners: dict[int, np.ndarray]
+    target_px: tuple[float, float] | None = None
+    timestamp_s: float = 0.0
+
+
+@dataclass(frozen=True)
+class ServoKinematics:
+    """Calibrated pan-on-base / tilt-on-camera SO(3) gimbal model."""
+
+    base_pan_deg: float
+    base_tilt_deg: float
+    base_wfc: np.ndarray
+    w_pan_rad_per_deg: np.ndarray
+    w_tilt_rad_per_deg: np.ndarray
+    rms_deg: float
+
+    def predict_wfc(self, pan_deg: float, tilt_deg: float) -> np.ndarray:
+        dp = float(pan_deg) - self.base_pan_deg
+        dt = float(tilt_deg) - self.base_tilt_deg
+        r_pan, _ = cv2.Rodrigues(self.w_pan_rad_per_deg * dp)
+        r_tilt, _ = cv2.Rodrigues(self.w_tilt_rad_per_deg * dt)
+        return _so3_project(r_pan @ self.base_wfc @ r_tilt)
+
+
+def fit_servo_kinematics(
+    samples: list[tuple[float, float, np.ndarray]],
+    *,
+    max_rms_deg: float = 10.0,
+) -> ServoKinematics | None:
+    """Fit w_pan, w_tilt, and R0 from (pan_deg, tilt_deg, world_from_camera) tuples."""
+    if len(samples) < 3:
+        return None
+    pans = np.array([float(s[0]) for s in samples], dtype=np.float64)
+    tilts = np.array([float(s[1]) for s in samples], dtype=np.float64)
+    rotations = [_so3_project(np.asarray(s[2], dtype=np.float64)) for s in samples]
+
+    if (pans.max() - pans.min()) < 1.0 and (tilts.max() - tilts.min()) < 1.0:
+        return None
+
+    mid_idx = int(np.argmin((pans - np.median(pans)) ** 2 + (tilts - np.median(tilts)) ** 2))
+    base_pan = float(pans[mid_idx])
+    base_tilt = float(tilts[mid_idx])
+    r0_init = rotations[mid_idx].copy()
+
+    # Initialize pan axis from pure-pan pairs (world-frame left multiplication).
+    pan_vecs: list[np.ndarray] = []
+    tilt_vecs: list[np.ndarray] = []
+    for i in range(len(samples)):
+        for j in range(i + 1, len(samples)):
+            dp = pans[j] - pans[i]
+            dt = tilts[j] - tilts[i]
+            if abs(dt) <= 2.0 and abs(dp) >= 4.0:
+                rv, _ = cv2.Rodrigues(rotations[j] @ rotations[i].T)
+                pan_vecs.append(rv.reshape(3) / dp)
+            if abs(dp) <= 2.0 and abs(dt) >= 4.0:
+                rv, _ = cv2.Rodrigues(rotations[i].T @ rotations[j])
+                tilt_vecs.append(rv.reshape(3) / dt)
+
+    deg2rad = math.pi / 180.0
+    w_pan_0 = (
+        np.median(np.vstack(pan_vecs), axis=0)
+        if pan_vecs
+        else np.array([0.0, 0.0, deg2rad], dtype=np.float64)
+    )
+    w_tilt_0 = (
+        np.median(np.vstack(tilt_vecs), axis=0)
+        if tilt_vecs
+        else np.array([deg2rad, 0.0, 0.0], dtype=np.float64)
+    )
+
+    params = np.concatenate([w_pan_0, w_tilt_0, np.zeros(3, dtype=np.float64)])
+
+    def _eval_res(p: np.ndarray) -> np.ndarray:
+        wp = p[0:3]
+        wt = p[3:6]
+        dr0, _ = cv2.Rodrigues(p[6:9])
+        r0 = r0_init @ dr0
+        res_list: list[np.ndarray] = []
+        for pan_v, tilt_v, r_obs in zip(pans, tilts, rotations):
+            r_pan, _ = cv2.Rodrigues(wp * (pan_v - base_pan))
+            r_tilt, _ = cv2.Rodrigues(wt * (tilt_v - base_tilt))
+            r_pred = r_pan @ r0 @ r_tilt
+            err_rv, _ = cv2.Rodrigues(r_obs.T @ r_pred)
+            res_list.append(err_rv.reshape(3))
+        return np.concatenate(res_list)
+
+    r_cur = _eval_res(params)
+    cost_cur = float(np.dot(r_cur, r_cur))
+    lam = 1e-2
+    eps = 1e-6
+    n_p = len(params)
+
+    for _ in range(25):
+        jac = np.empty((len(r_cur), n_p), dtype=np.float64)
+        for j in range(n_p):
+            p_plus = params.copy()
+            p_plus[j] += eps
+            jac[:, j] = (_eval_res(p_plus) - r_cur) / eps
+        jtj = jac.T @ jac
+        jtr = jac.T @ r_cur
+        diag = np.maximum(np.diag(jtj), 1e-8)
+        accepted = False
+        for _try in range(6):
+            a_mat = jtj + lam * np.diag(diag)
+            try:
+                step = -np.linalg.solve(a_mat, jtr)
+            except np.linalg.LinAlgError:
+                lam *= 10.0
+                continue
+            cand = params + step
+            r_cand = _eval_res(cand)
+            cost_cand = float(np.dot(r_cand, r_cand))
+            if cost_cand < cost_cur:
+                params = cand
+                r_cur = r_cand
+                cost_cur = cost_cand
+                lam = max(1e-6, lam * 0.3)
+                accepted = True
+                if float(np.linalg.norm(step)) < 1e-6:
+                    break
+                break
+            lam *= 5.0
+        if not accepted or float(np.linalg.norm(jtr)) < 1e-6:
+            break
+
+    dr0_final, _ = cv2.Rodrigues(params[6:9])
+    base_wfc = _so3_project(r0_init @ dr0_final)
+    per_frame_err_deg = [
+        math.degrees(float(np.linalg.norm(r_cur[i * 3 : (i + 1) * 3]))) for i in range(len(samples))
+    ]
+    rms_deg = math.sqrt(sum(e * e for e in per_frame_err_deg) / max(1, len(per_frame_err_deg)))
+    if not math.isfinite(rms_deg) or rms_deg > max_rms_deg:
+        return None
+    return ServoKinematics(
+        base_pan_deg=base_pan,
+        base_tilt_deg=base_tilt,
+        base_wfc=base_wfc,
+        w_pan_rad_per_deg=params[0:3].copy(),
+        w_tilt_rad_per_deg=params[3:6].copy(),
+        rms_deg=round(rms_deg, 3),
+    )
+
+
+@dataclass(frozen=True)
+class FrozenStaticMap:
+    """Immutable calibrated global static tank map after initial scan & freeze."""
+
+    world_tags: dict[int, np.ndarray]
+    tag_centers_xy: dict[int, tuple[float, float]]
+    mount_center: np.ndarray
+    servo_kinematics: ServoKinematics | None
+    target_xy: tuple[float, float] | None
+    rms_px: float
+    mapped_ids: list[int]
+    co_visible_edges: list[tuple[int, int]]
+    frame_count: int
+
+
+@dataclass
+class _SolvedTagView:
+    r_c_t: np.ndarray
+    t_c_t: np.ndarray
+    c_t: np.ndarray
+    obs_px: np.ndarray
+    c_unit: np.ndarray
+    rms_px: float
+    candidates: tuple[tuple[np.ndarray, np.ndarray, np.ndarray, float], ...] = ()
+
+
+@dataclass
+class _FrameRecord:
+    pan_deg: float
+    tilt_deg: float
+    views: dict[int, _SolvedTagView]
+    target_ray_cam: np.ndarray | None = None
+    key: tuple[int, ...] = field(default_factory=tuple)
+
+
+class StaticMapBuilder:
+    """Collect calm-water multi-view frames, build AprilTag Pose-Graph, and solve Fixed-Mount BA."""
+
+    _CARDINAL_DIRS: dict[int, tuple[float, float]] = {
+        1: (1.0, 0.0),   # East (+X)
+        2: (-1.0, 0.0),  # West (-X)
+        3: (0.0, -1.0),  # South (-Y)
+        4: (0.0, 1.0),   # North (+Y)
+    }
+
+    def __init__(
+        self,
+        camera_matrix: np.ndarray,
+        dist_coeffs: np.ndarray,
+        *,
+        fixed_tag_size_m: float,
+        water_z_m: float = 0.0,
+        floor_z_m: float = -0.21,
+        expected_tag_ids: tuple[int, ...] = (1, 2, 3, 4),
+        tank_radius_m: float = 0.60,
+        nominal_anchor_radius_m: float = 0.5203,
+        max_frames: int = 80,
+    ) -> None:
+        self._K = np.asarray(camera_matrix, dtype=np.float64).reshape(3, 3)
+        self._dist = np.asarray(dist_coeffs, dtype=np.float64).reshape(-1)
+        self._tag_size_m = float(fixed_tag_size_m)
+        self._water_z_m = float(water_z_m)
+        self._floor_z_m = float(floor_z_m)
+        self._expected_ids = tuple(int(t) for t in expected_tag_ids)
+        self._tank_radius_m = float(tank_radius_m)
+        self._nominal_anchor_radius_m = float(nominal_anchor_radius_m)
+        self._max_frames = max(10, int(max_frames))
+
+        half = self._tag_size_m * 0.5
+        self._local_tag_pts = np.array(
+            [[-half, half, 0.0], [half, half, 0.0], [half, -half, 0.0], [-half, -half, 0.0]],
+            dtype=np.float64,
+        )
+        self._frames: list[_FrameRecord] = []
+
+    def reset(self) -> None:
+        self._frames.clear()
+
+    def progress(self) -> dict[str, object]:
+        seen_ids: set[int] = set()
+        edges: set[tuple[int, int]] = set()
+        covis_frames = 0
+        for rec in self._frames:
+            tids = sorted(rec.views.keys())
+            seen_ids.update(tids)
+            if len(tids) >= 2:
+                covis_frames += 1
+                for idx_a in range(len(tids)):
+                    for idx_b in range(idx_a + 1, len(tids)):
+                        edges.add((tids[idx_a], tids[idx_b]))
+        return {
+            "frame_count": len(self._frames),
+            "covisible_frames": covis_frames,
+            "seen_tag_ids": sorted(seen_ids),
+            "co_visible_edges": [list(e) for e in sorted(edges)],
+        }
+
+    def _solve_single_tag_pnp(self, obs_px: np.ndarray) -> _SolvedTagView | None:
+        pts_px = np.asarray(obs_px, dtype=np.float64).reshape(4, 2)
+        if not np.isfinite(pts_px).all():
+            return None
+        try:
+            ok, rvecs, tvecs, _ = cv2.solvePnPGeneric(
+                self._local_tag_pts,
+                pts_px,
+                self._K,
+                self._dist,
+                flags=cv2.SOLVEPNP_IPPE_SQUARE,
+            )
+            undist = cv2.undistortPoints(pts_px.reshape(-1, 1, 2), self._K, self._dist).reshape(4, 2)
+        except cv2.error:
+            return None
+        if not ok or not rvecs:
+            return None
+
+        c_rays = np.column_stack((undist, np.ones(4, dtype=np.float64)))
+        c_unit = c_rays / np.linalg.norm(c_rays, axis=1, keepdims=True)
+
+        valid_cands: list[tuple[np.ndarray, np.ndarray, np.ndarray, float]] = []
+        for rv, tv in zip(rvecs, tvecs):
+            r_ct, _ = cv2.Rodrigues(rv)
+            t_ct = tv.reshape(3)
+            if not np.isfinite(r_ct).all() or not np.isfinite(t_ct).all():
+                continue
+            if ((self._local_tag_pts @ r_ct.T + t_ct)[:, 2] <= 0.05).any():
+                continue
+            c_t = -r_ct.T @ t_ct
+            if c_t[2] <= 0.05:
+                continue
+            proj, _ = cv2.projectPoints(self._local_tag_pts, rv, tv, self._K, self._dist)
+            diff = proj.reshape(4, 2) - pts_px
+            rms = float(np.sqrt(np.mean(np.sum(diff ** 2, axis=1))))
+            if rms <= 12.0:
+                valid_cands.append((r_ct, t_ct, c_t, rms))
+        if not valid_cands:
+            return None
+        valid_cands.sort(key=lambda item: item[3])
+        r0, t0, c0, rms0 = valid_cands[0]
+        return _SolvedTagView(
+            r_c_t=r0,
+            t_c_t=t0,
+            c_t=c0,
+            obs_px=pts_px.copy(),
+            c_unit=c_unit,
+            rms_px=rms0,
+            candidates=tuple(valid_cands[:2]),
+        )
+
+    def add_frame(self, frame: ScanFrame) -> bool:
+        views: dict[int, _SolvedTagView] = {}
+        for tid in self._expected_ids:
+            if tid in frame.tag_corners:
+                solved = self._solve_single_tag_pnp(frame.tag_corners[tid])
+                if solved is not None:
+                    views[int(tid)] = solved
+        if not views:
+            return False
+
+        target_ray_cam: np.ndarray | None = None
+        if frame.target_px is not None:
+            t_px = np.asarray(frame.target_px, dtype=np.float64).reshape(1, 1, 2)
+            if np.isfinite(t_px).all():
+                try:
+                    undist_t = cv2.undistortPoints(t_px, self._K, self._dist).reshape(2)
+                    target_ray_cam = np.array([undist_t[0], undist_t[1], 1.0], dtype=np.float64)
+                except cv2.error:
+                    target_ray_cam = None
+
+        rec = _FrameRecord(
+            pan_deg=float(frame.pan_deg),
+            tilt_deg=float(frame.tilt_deg),
+            views=views,
+            target_ray_cam=target_ray_cam,
+            key=tuple(sorted(views.keys())),
+        )
+        if len(self._frames) >= self._max_frames:
+            # Prefer keeping co-visible multi-tag views over single-tag duplicates.
+            drop_idx = next((idx for idx, existing in enumerate(self._frames) if len(existing.views) == 1), 0)
+            self._frames.pop(drop_idx)
+        self._frames.append(rec)
+        return True
+
+    def _select_keyframes(self, connected_ids: set[int], max_keyframes: int = 18) -> list[_FrameRecord]:
+        buckets: dict[tuple[int, ...], list[_FrameRecord]] = {}
+        for rec in self._frames:
+            sub = tuple(sorted(tid for tid in rec.views if tid in connected_ids))
+            if not sub:
+                continue
+            buckets.setdefault(sub, []).append(rec)
+        multi_keys = sorted([k for k in buckets if len(k) >= 2], key=lambda k: (-len(k), k))
+        single_keys = sorted([k for k in buckets if len(k) == 1])
+
+        selected: list[_FrameRecord] = []
+        # Evenly pick from multi-tag subsets first, then single-tag subsets.
+        for key in [*multi_keys, *single_keys]:
+            group = buckets[key]
+            quota = max(1, min(len(group), 4 if len(key) >= 2 else 2))
+            if quota >= len(group):
+                chosen = group
+            else:
+                idxs = np.linspace(0, len(group) - 1, quota, dtype=int)
+                chosen = [group[int(i)] for i in idxs]
+            for item in chosen:
+                selected.append(item)
+                if len(selected) >= max_keyframes:
+                    return selected
+        return selected
+
+    def build(self) -> FrozenStaticMap | None:
+        if len(self._frames) < 2:
+            return None
+
+        # Stage 2: Aggregate pairwise SE(2) relative transforms (disambiguating IPPE planar flips).
+        pair_obs: dict[tuple[int, int], list[tuple[float, float, float]]] = {}
+        disambig_ct: dict[tuple[int, int], list[np.ndarray]] = {}
+        for rec_idx, rec in enumerate(self._frames):
+            tids = sorted(rec.views.keys())
+            if len(tids) < 2:
+                continue
+            for idx_a in range(len(tids)):
+                for idx_b in range(idx_a + 1, len(tids)):
+                    i, j = tids[idx_a], tids[idx_b]
+                    vi, vj = rec.views[i], rec.views[j]
+                    cands_i = vi.candidates or ((vi.r_c_t, vi.t_c_t, vi.c_t, vi.rms_px),)
+                    cands_j = vj.candidates or ((vj.r_c_t, vj.t_c_t, vj.c_t, vj.rms_px),)
+                    best_pair: tuple[float, float, float, float, np.ndarray, np.ndarray] | None = None
+                    for r_ci, t_ci, ct_i, rms_i in cands_i:
+                        for r_cj, t_cj, ct_j, rms_j in cands_j:
+                            # T_ij = inv(T_c_i) @ T_c_j
+                            r_ij = r_ci.T @ r_cj
+                            t_ij = r_ci.T @ (t_cj - t_ci)
+                            rzz = float(r_ij[2, 2])
+                            dz = abs(float(t_ij[2]))
+                            if rzz < 0.85 or dz > 0.15:
+                                continue
+                            score = (1.0 - rzz) * 5.0 + dz + 0.01 * (rms_i + rms_j)
+                            dx, dy = float(t_ij[0]), float(t_ij[1])
+                            dyaw = math.atan2(float(r_ij[1, 0]), float(r_ij[0, 0]))
+                            if best_pair is None or score < best_pair[0]:
+                                best_pair = (score, dx, dy, dyaw, ct_i, ct_j)
+                    if best_pair is not None:
+                        _, dx, dy, dyaw, ct_i, ct_j = best_pair
+                        pair_obs.setdefault((i, j), []).append((dx, dy, dyaw))
+                        disambig_ct.setdefault((rec_idx, i), []).append(ct_i)
+                        disambig_ct.setdefault((rec_idx, j), []).append(ct_j)
+
+        if not pair_obs:
+            return None
+
+        # Build symmetric adjacency list with aggregated SE(2) edges.
+        adj: dict[int, list[tuple[int, float, float, float, int]]] = {}
+        for (i, j), vals in pair_obs.items():
+            dx_m = float(np.median([v[0] for v in vals]))
+            dy_m = float(np.median([v[1] for v in vals]))
+            dyaw_m = _circular_median_rad([v[2] for v in vals])
+            w = len(vals)
+            adj.setdefault(i, []).append((j, dx_m, dy_m, dyaw_m, w))
+            # Reverse edge: t_ji = -R(-dyaw) @ [dx, dy], dyaw_ji = -dyaw
+            c, s = math.cos(-dyaw_m), math.sin(-dyaw_m)
+            rx = -(c * dx_m - s * dy_m)
+            ry = -(s * dx_m + c * dy_m)
+            adj.setdefault(j, []).append((i, rx, ry, _wrap_rad(-dyaw_m), w))
+
+        # Stage 3: BFS spanning tree from highest-degree seed tag.
+        seed = max(adj.keys(), key=lambda tid: (len(adj[tid]), -tid))
+        init_poses: dict[int, tuple[float, float, float]] = {seed: (0.0, 0.0, 0.0)}
+        queue: deque[int] = deque([seed])
+        while queue:
+            u = queue.popleft()
+            xu, yu, yaw_u = init_poses[u]
+            cu, su = math.cos(yaw_u), math.sin(yaw_u)
+            for v, dx, dy, dyaw, _w in sorted(adj.get(u, []), key=lambda item: (-item[4], item[0])):
+                if v in init_poses:
+                    continue
+                xv = xu + (cu * dx - su * dy)
+                yv = yu + (su * dx + cu * dy)
+                init_poses[v] = (xv, yv, _wrap_rad(yaw_u + dyaw))
+                queue.append(v)
+
+        connected_ids = sorted(init_poses.keys())
+        if len(connected_ids) < 2:
+            return None
+
+        # Stage 4: Initial fixed mount center C_fixed via median across frames (preferring disambiguated IPPE views).
+        c_samples: list[np.ndarray] = []
+        for rec_idx, rec in enumerate(self._frames):
+            vis_conn = [tid for tid in rec.views if tid in init_poses]
+            if len(vis_conn) >= 2:
+                for tid in vis_conn:
+                    x, y, yaw = init_poses[tid]
+                    p_tag = np.array([x, y, self._floor_z_m], dtype=np.float64)
+                    ct_list = disambig_ct.get((rec_idx, tid))
+                    ct_use = np.median(np.vstack(ct_list), axis=0) if ct_list else rec.views[tid].c_t
+                    c_samples.append(p_tag + _rot_z(yaw) @ ct_use)
+        if not c_samples:
+            for rec in self._frames:
+                for tid, view in rec.views.items():
+                    if tid in init_poses:
+                        x, y, yaw = init_poses[tid]
+                        p_tag = np.array([x, y, self._floor_z_m], dtype=np.float64)
+                        c_samples.append(p_tag + _rot_z(yaw) @ view.c_t)
+        c_init = np.median(np.vstack(c_samples), axis=0)
+        if c_init[2] <= self._water_z_m:
+            c_init[2] = max(self._water_z_m + 0.35, float(c_init[2]))
+
+        # Stage 5: Variable-Projection Fixed-Mount Bundle Adjustment (pure NumPy LM).
+        keyframes = self._select_keyframes(set(connected_ids), max_keyframes=18)
+        opt_tags = [tid for tid in connected_ids if tid != seed]
+
+        theta = np.zeros(3 + 3 * len(opt_tags), dtype=np.float64)
+        theta[0:3] = c_init
+        for idx_t, tid in enumerate(opt_tags):
+            theta[3 + idx_t * 3 : 6 + idx_t * 3] = init_poses[tid]
+
+        def _unpack(th: np.ndarray) -> tuple[np.ndarray, dict[int, np.ndarray]]:
+            cam_c = th[0:3]
+            tags_w: dict[int, np.ndarray] = {
+                seed: tag_corners_from_pose(*init_poses[seed], self._tag_size_m, self._floor_z_m)
+            }
+            for idx_t, tid in enumerate(opt_tags):
+                cx_t, cy_t, yaw_t = th[3 + idx_t * 3 : 6 + idx_t * 3]
+                tags_w[tid] = tag_corners_from_pose(cx_t, cy_t, yaw_t, self._tag_size_m, self._floor_z_m)
+            return cam_c, tags_w
+
+        def _residuals(th: np.ndarray, *, huber_delta: float = 3.0) -> tuple[np.ndarray, np.ndarray, list[np.ndarray | None]]:
+            cam_c, tags_w = _unpack(th)
+            raw_list: list[np.ndarray] = []
+            w_list: list[np.ndarray] = []
+            kf_rots: list[np.ndarray | None] = []
+            for rec in keyframes:
+                tids_k = [tid for tid in rec.key if tid in tags_w]
+                if not tids_k:
+                    kf_rots.append(None)
+                    continue
+                pts_k = np.vstack([tags_w[tid] for tid in tids_k])
+                px_k = np.vstack([rec.views[tid].obs_px for tid in tids_k])
+                rays_k = np.vstack([rec.views[tid].c_unit for tid in tids_k])
+                wfc_k = wahba_rotation(cam_c, pts_k, rays_k)
+                if wfc_k is None:
+                    kf_rots.append(None)
+                    raw_list.append(np.full(len(pts_k) * 2, 30.0, dtype=np.float64))
+                    w_list.append(np.full(len(pts_k) * 2, 30.0, dtype=np.float64))
+                    continue
+                kf_rots.append(wfc_k)
+                rot = wfc_k.T
+                trans = -rot @ cam_c
+                rv, _ = cv2.Rodrigues(rot)
+                proj, _ = cv2.projectPoints(pts_k, rv, trans, self._K, self._dist)
+                diff = (proj.reshape(-1, 2) - px_k).reshape(-1)
+                raw_list.append(diff)
+                abs_d = np.abs(diff)
+                # IRLS Huber weighting sqrt(rho(r))
+                scale = np.where(abs_d <= huber_delta, 1.0, np.sqrt(huber_delta / np.maximum(abs_d, 1e-9)))
+                w_list.append(diff * scale)
+            return np.concatenate(raw_list), np.concatenate(w_list), kf_rots
+
+        raw_cur, res_cur, _ = _residuals(theta)
+        cost_cur = float(np.dot(res_cur, res_cur))
+        lam = 1e-2
+        eps = 1e-5
+        n_th = len(theta)
+
+        for _ in range(25):
+            jac = np.empty((len(res_cur), n_th), dtype=np.float64)
+            for j in range(n_th):
+                th_p = theta.copy()
+                th_p[j] += eps
+                _, res_p, _ = _residuals(th_p)
+                jac[:, j] = (res_p - res_cur) / eps
+            jtj = jac.T @ jac
+            jtr = jac.T @ res_cur
+            diag = np.maximum(np.diag(jtj), 1e-6)
+            accepted = False
+            for _try in range(6):
+                a_mat = jtj + lam * np.diag(diag)
+                try:
+                    step = -np.linalg.solve(a_mat, jtr)
+                except np.linalg.LinAlgError:
+                    lam *= 10.0
+                    continue
+                cand = theta + step
+                raw_cand, res_cand, _ = _residuals(cand)
+                cost_cand = float(np.dot(res_cand, res_cand))
+                if cost_cand < cost_cur:
+                    theta = cand
+                    raw_cur = raw_cand
+                    res_cur = res_cand
+                    cost_cur = cost_cand
+                    lam = max(1e-6, lam * 0.3)
+                    accepted = True
+                    break
+                lam *= 5.0
+            if not accepted or float(np.linalg.norm(jtr)) < 1e-5:
+                break
+
+        c_opt, tags_opt = _unpack(theta)
+        # Recompute RMS over 2D corner pixels.
+        corner_err2 = np.sum(raw_cur.reshape(-1, 2) ** 2, axis=1)
+        rms_px = float(np.sqrt(np.mean(corner_err2)))
+        if not math.isfinite(rms_px) or rms_px > 12.0 or c_opt[2] <= self._water_z_m:
+            return None
+
+        # Stage 6: Pure SE(2) canonical alignment to tank center & E/W/S/N axes (no scaling!).
+        centers_xy: dict[int, np.ndarray] = {
+            tid: tags_opt[tid].mean(axis=0)[:2] for tid in connected_ids
+        }
+        cardinal_centers = {tid: centers_xy[tid] for tid in connected_ids if tid in self._CARDINAL_DIRS}
+        alpha = 0.0
+        origin_xy = np.zeros(2, dtype=np.float64)
+
+        if len(cardinal_centers) >= 2:
+            # First find optimal in-plane rotation alpha aligning observed layout to cardinal directions.
+            if (1 in cardinal_centers and 2 in cardinal_centers) and (3 in cardinal_centers and 4 in cardinal_centers):
+                origin_xy = 0.5 * (
+                    0.5 * (cardinal_centers[1] + cardinal_centers[2])
+                    + 0.5 * (cardinal_centers[3] + cardinal_centers[4])
+                )
+            elif 1 in cardinal_centers and 2 in cardinal_centers:
+                origin_xy = 0.5 * (cardinal_centers[1] + cardinal_centers[2])
+            elif 3 in cardinal_centers and 4 in cardinal_centers:
+                origin_xy = 0.5 * (cardinal_centers[3] + cardinal_centers[4])
+            else:
+                origin_xy = np.mean(np.vstack(list(cardinal_centers.values())), axis=0)
+
+            sin_sum = 0.0
+            cos_sum = 0.0
+            if (1 in cardinal_centers and 2 in cardinal_centers) or (3 in cardinal_centers and 4 in cardinal_centers):
+                for tid, p_xy in cardinal_centers.items():
+                    q = p_xy - origin_xy
+                    d = self._CARDINAL_DIRS[tid]
+                    sin_sum += float(q[0] * d[1] - q[1] * d[0])
+                    cos_sum += float(q[0] * d[0] + q[1] * d[1])
+                if math.hypot(sin_sum, cos_sum) > 1e-6:
+                    alpha = math.atan2(sin_sum, cos_sum)
+            else:
+                # Pairwise chord Procrustes (handles 2 adjacent tags without shifting center to chord midpoint).
+                cids = sorted(cardinal_centers.keys())
+                for ia in range(len(cids)):
+                    for ib in range(ia + 1, len(cids)):
+                        ta, tb = cids[ia], cids[ib]
+                        q = cardinal_centers[tb] - cardinal_centers[ta]
+                        da = self._CARDINAL_DIRS[ta]
+                        db = self._CARDINAL_DIRS[tb]
+                        d = (db[0] - da[0], db[1] - da[1])
+                        sin_sum += float(q[0] * d[1] - q[1] * d[0])
+                        cos_sum += float(q[0] * d[0] + q[1] * d[1])
+                if math.hypot(sin_sum, cos_sum) > 1e-6:
+                    alpha = math.atan2(sin_sum, cos_sum)
+                # Shift origin so observed tags sit symmetrically around nominal cardinal directions.
+                rz_tmp = _rot_z(alpha)[:2, :2]
+                offsets = [
+                    rz_tmp @ p_xy - self._nominal_anchor_radius_m * np.array(self._CARDINAL_DIRS[tid], dtype=np.float64)
+                    for tid, p_xy in cardinal_centers.items()
+                ]
+                mean_offset = np.mean(np.vstack(offsets), axis=0)
+                origin_xy = rz_tmp.T @ mean_offset
+
+        rz_align = _rot_z(alpha)
+        origin_3d = np.array([float(origin_xy[0]), float(origin_xy[1]), 0.0], dtype=np.float64)
+
+        aligned_tags: dict[int, np.ndarray] = {}
+        aligned_centers_xy: dict[int, tuple[float, float]] = {}
+        for tid in connected_ids:
+            pts_al = (tags_opt[tid] - origin_3d) @ rz_align.T
+            pts_al[:, 2] = self._floor_z_m
+            aligned_tags[tid] = pts_al
+            ctr = pts_al.mean(axis=0)
+            aligned_centers_xy[tid] = (round(float(ctr[0]), 4), round(float(ctr[1]), 4))
+
+        mount_center = (c_opt - origin_3d) @ rz_align.T
+        if mount_center[2] <= self._water_z_m:
+            return None
+
+        # Stage 7: Recover aligned per-frame rotations via Wahba SVD and fit ServoKinematics.
+        servo_samples: list[tuple[float, float, np.ndarray]] = []
+        target_hits: list[np.ndarray] = []
+        for rec in self._frames:
+            tids_k = [tid for tid in rec.key if tid in aligned_tags]
+            if not tids_k:
+                continue
+            pts_k = np.vstack([aligned_tags[tid] for tid in tids_k])
+            rays_k = np.vstack([rec.views[tid].c_unit for tid in tids_k])
+            wfc_k = wahba_rotation(mount_center, pts_k, rays_k)
+            if wfc_k is None:
+                continue
+            servo_samples.append((rec.pan_deg, rec.tilt_deg, wfc_k))
+
+            # Stage 8: Collect multi-view static victim projections.
+            if rec.target_ray_cam is not None:
+                ray_w = wfc_k @ rec.target_ray_cam
+                if ray_w[2] < -1e-3 * float(np.linalg.norm(ray_w)):
+                    hit = mount_center + ((self._water_z_m - mount_center[2]) / ray_w[2]) * ray_w
+                    if np.isfinite(hit).all() and math.hypot(float(hit[0]), float(hit[1])) <= self._tank_radius_m + 0.08:
+                        target_hits.append(hit[:2])
+
+        servo_kin = fit_servo_kinematics(servo_samples)
+
+        frozen_target_xy: tuple[float, float] | None = None
+        if target_hits:
+            pts_t = np.vstack(target_hits)
+            med_t = np.median(pts_t, axis=0)
+            dists = np.linalg.norm(pts_t - med_t, axis=1)
+            q75 = float(np.percentile(dists, 75))
+            thresh = max(0.06, 1.5 * q75)
+            inliers = pts_t[dists <= thresh]
+            mean_t = np.mean(inliers, axis=0) if len(inliers) > 0 else med_t
+            frozen_target_xy = (round(float(mean_t[0]), 4), round(float(mean_t[1]), 4))
+
+        return FrozenStaticMap(
+            world_tags=aligned_tags,
+            tag_centers_xy=aligned_centers_xy,
+            mount_center=mount_center,
+            servo_kinematics=servo_kin,
+            target_xy=frozen_target_xy,
+            rms_px=round(rms_px, 2),
+            mapped_ids=connected_ids,
+            co_visible_edges=sorted(pair_obs.keys()),
+            frame_count=len(self._frames),
+        )

@@ -25,10 +25,12 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 if __package__:
+    from .autopilot import MarineAutopilot
     from .dataset_logger import StateDatasetLogger
     from .pantilt_bridge import PiBridge
     from .telemetry import CsvAttachment, DriveTelemetry, monotonic_ms
 else:
+    from autopilot import MarineAutopilot
     from dataset_logger import StateDatasetLogger
     from pantilt_bridge import PiBridge
     from telemetry import CsvAttachment, DriveTelemetry, monotonic_ms
@@ -730,6 +732,11 @@ class Application:
                 raise ValueError('FRONTEND_ORIGINS must contain loopback HTTP origins')
         self.telemetry = DriveTelemetry(self.mode, env)
         self.dataset = StateDatasetLogger(env.get('VISIONBOAT_LOG_DIR'), self.telemetry.run_id, self.mode)
+        self.autopilot = MarineAutopilot(self)
+
+    @staticmethod
+    def _api_error(status, code):
+        return ApiError(status, code)
 
     def handle(self, method, path, payload=None):
         if method == 'GET' and path == '/api/health':
@@ -748,6 +755,12 @@ class Application:
                 return 200, self.dataset.status()
             if path in ('/api/telemetry.csv', '/api/transitions.csv'):
                 return 200, self.telemetry.csv(path.removeprefix('/api/').removesuffix('.csv'))
+        if method == 'GET' and path == '/api/autopilot/status':
+            return 200, self.autopilot.snapshot()
+        if method == 'POST' and path == '/api/autopilot/start':
+            return 200, self.autopilot.start(payload or {})
+        if method == 'POST' and path == '/api/autopilot/stop':
+            return 200, self.autopilot.stop()
         if method == 'GET' and path == '/api/connection':
             return 200, {'mode': self.mode, 'configured': self.configured, 'pantilt_mode': self.pantilt_mode, 'pantilt_configured': True}
         if path.startswith('/api/boat/'):
@@ -838,6 +851,7 @@ class Application:
                     boat_state='armed',
                 )
             elif (method, endpoint) == ('POST', 'stop'):
+                self.autopilot.on_external_stop()
                 self.telemetry.on_stop(received_ms)
                 self._record_current_state(
                     'stop',
@@ -849,6 +863,8 @@ class Application:
             return status, body
 
     def close(self):
+        if hasattr(self, 'autopilot') and self.autopilot:
+            self.autopilot.stop()
         if self.boat:
             self.boat.close()
         self.pan.close()

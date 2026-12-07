@@ -58,8 +58,8 @@ export function ArrowDriveDashboard({
   const [autoRecoverEnabled, setAutoRecoverEnabled] = useState(true);
   const boat = useBoatApi({ autoConnect: true, autoRecover: autoRecoverEnabled });
   const [datasetStatus, setDatasetStatus] = useState<DatasetStatus | null>(null);
-  const [forwardPct, setForwardPct] = useState(75);
-  const [reversePct, setReversePct] = useState(75);
+  const [forwardPct, setForwardPct] = useState(70);
+  const [reversePct, setReversePct] = useState(70);
   const [steerDeg, setSteerDeg] = useState(30);
   const [reversePulse, setReversePulse] = useState(false);
   const [pulseActive, setPulseActive] = useState(true);
@@ -69,14 +69,25 @@ export function ArrowDriveDashboard({
     boat_pose?: { x_m: number; y_m: number; yaw_deg: number } | null;
     target_pose?: { x_m: number; y_m: number } | null;
     world_map?: {
-      boat?: { x_m: number; y_m: number; yaw_deg: number } | null;
+      boat?: { x_m: number; y_m: number; yaw_deg: number; vx_mps?: number; vy_mps?: number; pos_sigma_m?: number } | null;
       target?: { x_m: number; y_m: number } | null;
     } | null;
   }>(true);
   const telemetry = sharedTel.data;
   const [clockWall, setClockWall] = useState(() => Date.now());
   const [autoDriving, setAutoDriving] = useState(false);
-  const [stopDistM, setStopDistM] = useState(DEFAULT_GUIDANCE_CONFIG.stopDistM);
+  const [serverAutopilot, setServerAutopilot] = useState<{
+    active: boolean;
+    phase: string;
+    last_output?: {
+      distance_m?: number | null;
+      closing_speed_mps?: number;
+      coast_dist_m?: number;
+      reason?: string;
+    } | null;
+    error?: string | null;
+  } | null>(null);
+  const [stopDistM, setStopDistM] = useState(0.24);
   const [kpGain, setKpGain] = useState(DEFAULT_GUIDANCE_CONFIG.kp);
   const [kiGain, setKiGain] = useState(DEFAULT_GUIDANCE_CONFIG.ki);
   const [kdGain, setKdGain] = useState(DEFAULT_GUIDANCE_CONFIG.kd);
@@ -97,6 +108,34 @@ export function ArrowDriveDashboard({
     const timer = setInterval(() => setClockWall(Date.now()), 500);
     return () => clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    const lifecycle = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function pollAutopilot() {
+      try {
+        const res = await fetch('/api/autopilot/status', {
+          cache: 'no-store',
+          signal: AbortSignal.any([lifecycle.signal, AbortSignal.timeout(800)]),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (!lifecycle.signal.aborted) setServerAutopilot(data);
+        }
+      } catch {
+        // Ignore transient disconnect
+      } finally {
+        if (!lifecycle.signal.aborted) {
+          timer = setTimeout(() => void pollAutopilot(), serverAutopilot?.active ? 250 : 1500);
+        }
+      }
+    }
+    void pollAutopilot();
+    return () => {
+      lifecycle.abort();
+      clearTimeout(timer);
+    };
+  }, [serverAutopilot?.active]);
 
   useEffect(() => {
     const lifecycle = new AbortController();
@@ -168,8 +207,46 @@ export function ArrowDriveDashboard({
     pendingAutoStartRef.current = false;
     setAutoDriving(false);
     clearAllKeys();
+    void fetch('/api/autopilot/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    }).catch(() => undefined);
     void boat.stop();
   }, [clearAllKeys, boat.stop]);
+
+  const toggleServerAutopilot = useCallback(async () => {
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    clearAllKeys();
+    setAutoDriving(false);
+    pendingAutoStartRef.current = false;
+    try {
+      if (serverAutopilot?.active) {
+        const res = await fetch('/api/autopilot/stop', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        });
+        if (res.ok) setServerAutopilot(await res.json());
+      } else {
+        const res = await fetch('/api/autopilot/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            stop_dist_m: stopDistM,
+            kp: kpGain,
+            ki: kiGain,
+            kd: kdGain,
+            pulse_mode: guidancePulseMode,
+            cruise_forward_pct: forwardPct,
+          }),
+        });
+        if (res.ok) setServerAutopilot(await res.json());
+      }
+    } catch {
+      // Surface status cleanly via polling/alerts
+    }
+  }, [clearAllKeys, forwardPct, guidancePulseMode, kdGain, kiGain, kpGain, serverAutopilot?.active, stopDistM]);
 
   const toggleAutoLaunch = useCallback(() => {
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
@@ -323,7 +400,18 @@ export function ArrowDriveDashboard({
       const tel = telemetryRef.current;
       const poseObs =
         tel?.pose && tel.source !== 'waiting' && tel.source !== 'stale'
-          ? { x_m: tel.pose.x_m, y_m: tel.pose.y_m, yaw_deg: tel.pose.yaw_deg, yaw_rate_dps: tel.pose.yaw_rate_dps }
+          ? {
+              x_m: tel.pose.x_m,
+              y_m: tel.pose.y_m,
+              yaw_deg: tel.pose.yaw_deg,
+              yaw_rate_dps: tel.pose.yaw_rate_dps,
+              vx_mps: tel.velocity_xy_mps?.[0] ?? null,
+              vy_mps: tel.velocity_xy_mps?.[1] ?? null,
+              speed_mps: tel.pose.speed_mps,
+              pose_source: tel.source,
+              vision_age_ms: tel.vision_age_ms,
+              pos_sigma_m: tel.pos_sigma_m ?? null,
+            }
           : camFallbackRef.current.boat;
       const targetObs = tel?.target ?? camFallbackRef.current.target;
       const cruisePct = Math.min(limits.max_throttle_pct, Math.max(limits.min_throttle_pct, Math.round(forwardPct)));
@@ -704,20 +792,36 @@ export function ArrowDriveDashboard({
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <button
-          type="button"
-          data-testid="auto-launch-btn"
-          disabled={!boat.connected && !boat.armed}
-          onClick={toggleAutoLaunch}
-          className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-bold cursor-pointer disabled:opacity-45 ${
-            autoDriving
-              ? 'border-amber-600 bg-amber-500 text-slate-950 hover:bg-amber-600'
-              : 'border-blue-700 bg-blue-700 text-white hover:bg-blue-800'
-          }`}
-        >
-          <Play className="h-3.5 w-3.5" />
-          <span>{autoDriving ? 'PID 추적 정지 (Enter / P)' : 'PID 대상 찾아가기 (Enter / P)'}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-testid="auto-launch-btn"
+            disabled={(!boat.connected && !boat.armed) || Boolean(serverAutopilot?.active)}
+            onClick={toggleAutoLaunch}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-bold cursor-pointer disabled:opacity-45 ${
+              autoDriving
+                ? 'border-amber-600 bg-amber-500 text-slate-950 hover:bg-amber-600'
+                : 'border-blue-700 bg-blue-700 text-white hover:bg-blue-800'
+            }`}
+          >
+            <Play className="h-3.5 w-3.5" />
+            <span>{autoDriving ? 'PID 추적 정지 (Enter / P)' : 'PID 대상 찾아가기 (Enter / P)'}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="server-autopilot-btn"
+            disabled={!boat.connected && !serverAutopilot?.active}
+            onClick={() => void toggleServerAutopilot()}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-bold cursor-pointer disabled:opacity-45 ${
+              serverAutopilot?.active
+                ? 'border-rose-700 bg-rose-600 text-white hover:bg-rose-700'
+                : 'border-teal-700 bg-teal-700 text-white hover:bg-teal-800'
+            }`}
+          >
+            <Play className="h-3.5 w-3.5" />
+            <span>{serverAutopilot?.active ? `서버 20Hz 정지 (${serverAutopilot.phase})` : '서버 20Hz 저지연 자동 구조'}</span>
+          </button>
+        </div>
         <p className="text-[11px] text-slate-600">
           수동 방향키/스틱 조작 시 자율 모드는 <strong>즉시 해제</strong>됩니다.
         </p>
@@ -727,6 +831,11 @@ export function ArrowDriveDashboard({
         <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
           <span>
             거리 <strong>{guidanceStatus?.distanceM !== null && guidanceStatus?.distanceM !== undefined ? `${guidanceStatus.distanceM.toFixed(2)}m` : '—'}</strong>
+            {' '}(여유 <strong>{guidanceStatus?.remainingDistM !== null && guidanceStatus?.remainingDistM !== undefined ? `${guidanceStatus.remainingDistM.toFixed(2)}m` : '—'}</strong>)
+          </span>
+          <span>
+            접근속도 <strong>{guidanceStatus ? `${guidanceStatus.closingSpeedMps.toFixed(2)}m/s` : '—'}</strong>
+            {' · '}예측활주 <strong>{guidanceStatus ? `${guidanceStatus.coastDistM.toFixed(2)}m` : '—'}</strong>
           </span>
           <span>
             헤딩 오차 <strong>{guidanceStatus?.headingErrDeg !== null && guidanceStatus?.headingErrDeg !== undefined ? `${guidanceStatus.headingErrDeg >= 0 ? '+' : ''}${guidanceStatus.headingErrDeg.toFixed(0)}°` : '—'}</strong>
@@ -735,6 +844,14 @@ export function ArrowDriveDashboard({
             듀티 <strong>{guidanceStatus ? `${Math.round(guidanceStatus.dutyRatio * 100)}%` : '—'}</strong>
           </span>
         </div>
+        {serverAutopilot?.active && serverAutopilot.last_output?.reason && (
+          <p className="font-mono text-[11px] font-semibold text-teal-800">
+            [서버 20Hz] {serverAutopilot.phase}: {serverAutopilot.last_output.reason}
+          </p>
+        )}
+        {serverAutopilot?.error && (
+          <p className="text-[11px] font-semibold text-rose-700">서버 자율주행 오류: {serverAutopilot.error}</p>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-600">
           <span>
             PID 항{' '}
@@ -758,14 +875,14 @@ export function ArrowDriveDashboard({
 
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
         <label className="block">
-          <span className="text-slate-600 font-medium">정지 반경 (m)</span>
+          <span className="text-slate-600 font-medium">안전 정지거리 (선체 포함 m)</span>
           <input
             type="number"
             step={0.02}
             min={0.08}
             max={0.45}
             value={stopDistM}
-            onChange={(e) => setStopDistM(Math.max(0.08, Math.min(0.45, Number(e.target.value) || 0.15)))}
+            onChange={(e) => setStopDistM(Math.max(0.08, Math.min(0.45, Number(e.target.value) || 0.24)))}
             className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono"
           />
         </label>

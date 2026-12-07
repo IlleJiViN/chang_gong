@@ -37,6 +37,7 @@ from boat_vision import (  # noqa: E402
 from detect_pink import PinkDetector, draw_box  # noqa: E402
 from detect_yolo import YoloDetector  # noqa: E402
 from laptop_demo import ROLE_LABELS, annotate_tags, build_detector  # noqa: E402
+from pose_graph import ScanFrame, StaticMapBuilder  # noqa: E402
 from session_recorder import VisionSessionRecorder  # noqa: E402
 from world_map import GlobalWorldMap  # noqa: E402
 
@@ -477,6 +478,7 @@ class _PanTiltTracker:
         target_id: int = 0,
         enabled: bool = True,
         patrol_enabled: bool = False,
+        scan_once_enabled: bool = False,
         patrol_dwell_s: float = 0.45,
     ) -> None:
         self._explicit_base = self._normalize_base(api_url)
@@ -485,10 +487,15 @@ class _PanTiltTracker:
         self._event = threading.Event()
         self._stop = threading.Event()
 
-        self._patrol_enabled = bool(patrol_enabled)
+        self._scan_once_enabled = bool(scan_once_enabled)
+        self._patrol_enabled = bool(patrol_enabled or self._scan_once_enabled)
         self._patrol_dwell_s = max(0.05, float(patrol_dwell_s))
         self._patrol_index = 0
         self._patrol_arrived_s: float | None = None
+        self._scan_visited: set[int] = set()
+        self._scan_completed_seq: int = 0
+        self._track_started_s: float = time.monotonic()
+        self._lost_search_dir: float = 1.0
         self._enabled = False if self._patrol_enabled else bool(enabled)
         self._target_id = int(target_id)
         self._invert_pan = False
@@ -619,6 +626,7 @@ class _PanTiltTracker:
         *,
         enabled: bool | None = None,
         patrol_enabled: bool | None = None,
+        scan_once: bool | None = None,
         patrol_dwell_s: float | None = None,
         hold_only: bool | None = None,
         target_id: int | None = None,
@@ -691,8 +699,11 @@ class _PanTiltTracker:
                 self._enabled = enabled
                 if enabled:
                     self._hold_only = False
-                    if patrol_enabled is not True:
+                    self._track_started_s = time.monotonic()
+                    if patrol_enabled is not True and scan_once is not True:
                         self._patrol_enabled = False
+                        self._scan_once_enabled = False
+                        self._scan_visited.clear()
                         self._patrol_arrived_s = None
                     self._retry_after = 0.0
                     self._error = None
@@ -709,6 +720,8 @@ class _PanTiltTracker:
                 if hold_only:
                     self._enabled = False
                     self._patrol_enabled = False
+                    self._scan_once_enabled = False
+                    self._scan_visited.clear()
                     self._patrol_arrived_s = None
                     self._locked = False
                     self._vel_pan = 0.0
@@ -720,11 +733,33 @@ class _PanTiltTracker:
                     self._error = None
                 elif not self._enabled and not self._patrol_enabled:
                     self._state = "off"
+            if scan_once is not None:
+                if not isinstance(scan_once, bool):
+                    raise ValueError("scan_once must be a boolean")
+                self._scan_once_enabled = scan_once
+                self._scan_visited.clear()
+                self._patrol_arrived_s = None
+                if scan_once:
+                    self._patrol_index = 0
+                    self._patrol_enabled = True
+                    self._hold_only = False
+                    self._enabled = False
+                    self._locked = False
+                    self._error_px = None
+                    self._error_norm = None
+                    self._retry_after = 0.0
+                    self._error = None
+                    self._state = "scanning"
+                elif not self._patrol_enabled and not self._enabled and not self._hold_only:
+                    self._state = "off"
             if patrol_enabled is not None:
                 if not isinstance(patrol_enabled, bool):
                     raise ValueError("patrol_enabled must be a boolean")
                 self._patrol_enabled = patrol_enabled
                 self._patrol_arrived_s = None
+                if not patrol_enabled:
+                    self._scan_once_enabled = False
+                    self._scan_visited.clear()
                 if patrol_enabled:
                     self._hold_only = False
                     self._enabled = False
@@ -733,7 +768,7 @@ class _PanTiltTracker:
                     self._error_norm = None
                     self._retry_after = 0.0
                     self._error = None
-                    self._state = "patrolling"
+                    self._state = "scanning" if self._scan_once_enabled else "patrolling"
                 elif not self._enabled and not self._hold_only:
                     self._state = "off"
             if recenter:
@@ -748,9 +783,13 @@ class _PanTiltTracker:
     def _snapshot_locked(self) -> dict[str, object]:
         waypoints = self._patrol_waypoints(self._limits)
         wp_idx = self._patrol_index % len(waypoints) if waypoints else 0
+        settled = bool(abs(self._vel_pan) < 1.2 and abs(self._vel_tilt) < 1.2)
         return {
             "enabled": self._enabled,
             "patrol_enabled": self._patrol_enabled,
+            "scan_once_enabled": self._scan_once_enabled,
+            "scan_completed_seq": self._scan_completed_seq,
+            "scan_once_progress": f"{len(self._scan_visited)}/{len(waypoints)}",
             "patrol_sector": waypoints[wp_idx][0] if waypoints else None,
             "patrol_waypoint_index": wp_idx,
             "patrol_waypoint_count": len(waypoints),
@@ -758,10 +797,13 @@ class _PanTiltTracker:
             "target_id": self._target_id,
             "state": self._state,
             "locked": self._locked,
+            "settled": settled,
             "connected": self._session is not None,
             "pantilt_mode": self._pantilt_mode,
             "pan_deg": round(self._pan_deg, 1),
             "tilt_deg": round(self._tilt_deg, 1),
+            "vel_pan_dps": round(self._vel_pan, 2),
+            "vel_tilt_dps": round(self._vel_tilt, 2),
             "limits": dict(self._limits),
             "target_px": list(self._target_px) if self._target_px is not None else None,
             "error_px": list(self._error_px) if self._error_px is not None else None,
@@ -987,18 +1029,28 @@ class _PanTiltTracker:
                     wp_idx = self._patrol_index % len(waypoints)
                     _sector_name, wp_pan, wp_tilt = waypoints[wp_idx]
                     arrived_at = self._patrol_arrived_s
+                    scan_once = self._scan_once_enabled
+                    visited = set(self._scan_visited)
                 dp_rem = wp_pan - pan_f
                 dt_rem = wp_tilt - tilt_f
                 preset = SPEED_PRESETS.get(speed, SPEED_PRESETS["normal"])
                 max_vel = min(32.0, preset["max_vel"])
                 max_accel = min(75.0, preset["max_accel"])
+                scan_completed = False
                 if abs(dp_rem) <= 1.2 and abs(dt_rem) <= 1.2:
                     des_vp = 0.0
                     des_vt = 0.0
                     if arrived_at is None:
                         arrived_at = now
                     if (now - arrived_at) >= patrol_dwell_s:
-                        wp_idx = (wp_idx + 1) % len(waypoints)
+                        if scan_once:
+                            visited.add(wp_idx)
+                            if len(visited) >= len(waypoints):
+                                scan_completed = True
+                            else:
+                                wp_idx = (wp_idx + 1) % len(waypoints)
+                        else:
+                            wp_idx = (wp_idx + 1) % len(waypoints)
                         arrived_at = None
                 else:
                     arrived_at = None
@@ -1017,7 +1069,17 @@ class _PanTiltTracker:
                     self._patrol_index = wp_idx
                     self._patrol_arrived_s = arrived_at
                     self._last_tick_s = now
-                    self._state = "patrolling"
+                    if scan_once:
+                        self._scan_visited = visited
+                    if scan_completed:
+                        self._scan_once_enabled = False
+                        self._patrol_enabled = False
+                        self._enabled = True
+                        self._track_started_s = now
+                        self._scan_completed_seq += 1
+                        self._state = "searching"
+                    else:
+                        self._state = "scanning" if scan_once else "patrolling"
                     self._locked = False
                     self._error_px = None
                     self._error_norm = None
@@ -1037,10 +1099,36 @@ class _PanTiltTracker:
                     speed=speed,
                 )
                 with self._lock:
+                    lost_long = (
+                        not is_fresh
+                        and (now - last_seen) >= 2.0
+                        and (now - self._track_started_s) >= 2.0
+                    )
+                    search_dir = self._lost_search_dir
+                if lost_long and abs(next_vp) < 0.5 and abs(next_vt) < 0.5:
+                    t_mid = round((track_limits["tilt_min_deg"] + track_limits["tilt_max_deg"]) * 0.5, 1)
+                    if next_tilt_f >= track_limits["tilt_max_deg"] - 4.0:
+                        search_dir = -1.0
+                    elif next_tilt_f <= track_limits["tilt_min_deg"] + 4.0:
+                        search_dir = 1.0
+                    des_vt_s = 12.0 * search_dir
+                    dv_s = 30.0 * dt
+                    next_vt = vel_tilt + max(-dv_s, min(dv_s, des_vt_s - vel_tilt))
+                    next_tilt_f = max(
+                        track_limits["tilt_min_deg"],
+                        min(track_limits["tilt_max_deg"], tilt_f + next_vt * dt),
+                    )
+                    pan_target = max(limits["pan_min_deg"], min(limits["pan_max_deg"], 86.0))
+                    next_vp = max(-8.0, min(8.0, (pan_target - pan_f) * 1.5))
+                    next_pan_f = max(limits["pan_min_deg"], min(limits["pan_max_deg"], pan_f + next_vp * dt))
+                else:
+                    search_dir = self._lost_search_dir
+                with self._lock:
                     self._pan_f = next_pan_f
                     self._tilt_f = next_tilt_f
                     self._vel_pan = next_vp
                     self._vel_tilt = next_vt
+                    self._lost_search_dir = search_dir
                     self._last_tick_s = now
                     if is_fresh and target_px is not None:
                         self._state = "locked"
@@ -1157,20 +1245,85 @@ def _extract_target_pixel(
     return None
 
 
-def _load_base_calibration(cal_path: Path | None) -> Calibration:
-    if cal_path is not None and cal_path.is_file():
-        data = json.loads(cal_path.read_text(encoding="utf-8"))
-        if data.get("world_tags") and data.get("camera_matrix"):
-            return Calibration.from_dict(data)
-    default_layout = VISION_DIR / "layout.json"
-    if default_layout.is_file():
-        try:
-            data = json.loads(default_layout.read_text(encoding="utf-8"))
-            if data.get("world_tags") and data.get("camera_matrix"):
-                return Calibration.from_dict(data)
-        except Exception:
-            pass
-    return default_cardinal_calibration()
+def compute_projection_valid(
+    cal_info: dict[str, object],
+    *,
+    visible_anchor_ids: list[int],
+    cal_updated_this_frame: bool,
+    servo_delta_deg: float,
+    servo_moving: bool = False,
+    cal_locked: bool = False,
+) -> bool:
+    """Reject stale extrinsics when visible anchor calibration failed or servo moved off anchor."""
+    if not cal_info.get("calibrated"):
+        return False
+    reproj = cal_info.get("reproj_px")
+    reproj_ok = reproj is None or float(reproj) <= 12.0
+    if not reproj_ok:
+        return False
+    map_frozen = bool(cal_info.get("map_frozen"))
+    update_mode = cal_info.get("update_mode")
+    mount_ready = bool(
+        cal_info.get("mount_fixed")
+        or map_frozen
+        or cal_locked
+        or len(visible_anchor_ids) >= 2
+    )
+    if not mount_ready:
+        return False
+    if visible_anchor_ids and not cal_updated_this_frame and not cal_locked:
+        if map_frozen and update_mode == "servo_kinematics" and not servo_moving:
+            return True
+        if servo_delta_deg > 1.5 or servo_moving or update_mode == "stale":
+            return False
+        return True
+    if cal_updated_this_frame:
+        return True
+    if map_frozen and update_mode == "servo_kinematics" and not servo_moving:
+        return True
+    return bool(not visible_anchor_ids and (cal_locked or (servo_delta_deg <= 1.5 and not servo_moving)))
+
+
+def _load_base_calibration(
+    cal_path: Path | None,
+    *,
+    fixed_tag_mm: float | None = None,
+    boat_tag_mm: float | None = None,
+) -> Calibration:
+    env_fixed = os.environ.get("VISIONBOAT_FIXED_TAG_MM")
+    env_boat = os.environ.get("VISIONBOAT_BOAT_TAG_MM")
+    eff_fixed_mm = fixed_tag_mm if fixed_tag_mm is not None else (float(env_fixed) if env_fixed else None)
+    eff_boat_mm = boat_tag_mm if boat_tag_mm is not None else (float(env_boat) if env_boat else None)
+
+    for candidate_path in (cal_path, VISION_DIR / "layout.json"):
+        if candidate_path is not None and candidate_path.is_file():
+            try:
+                data = json.loads(candidate_path.read_text(encoding="utf-8"))
+                if data.get("world_tags") and data.get("camera_matrix"):
+                    if eff_boat_mm is not None and eff_boat_mm > 0 and isinstance(data.get("boat"), dict):
+                        data["boat"]["tag_size_m"] = eff_boat_mm / 1000.0
+                    return Calibration.from_dict(data)
+            except Exception:
+                pass
+    kwargs: dict[str, float] = {}
+    if eff_fixed_mm is not None and eff_fixed_mm > 0:
+        kwargs["fixed_tag_size_m"] = eff_fixed_mm / 1000.0
+    if eff_boat_mm is not None and eff_boat_mm > 0:
+        kwargs["boat_tag_size_m"] = eff_boat_mm / 1000.0
+    return default_cardinal_calibration(**kwargs)
+
+
+def _infer_fixed_tag_size_m(cal: Calibration) -> float:
+    for pts in cal.world_tags.values():
+        side = float(np.linalg.norm(pts[1] - pts[0]))
+        if math.isfinite(side) and side > 1e-3:
+            return side
+    return 0.08
+
+
+def _infer_floor_z_m(cal: Calibration) -> float:
+    zs = [float(pts[:, 2].mean()) for pts in cal.world_tags.values()]
+    return sum(zs) / len(zs) if zs else -0.21
 
 
 class CameraWorker:
@@ -1187,6 +1340,9 @@ class CameraWorker:
         track_tag: int = 0,
         track_enabled: bool | None = None,
         patrol_enabled: bool = False,
+        scan_once: bool = False,
+        fixed_tag_mm: float | None = None,
+        boat_tag_mm: float | None = None,
         sessions_dir: Path | str | None = None,
         rotate_deg: int = 90,
     ) -> None:
@@ -1196,12 +1352,37 @@ class CameraWorker:
         self._frame_ready = threading.Condition(self._lock)
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
-        self._base_calibration = _load_base_calibration(calibration_path)
+        self._base_calibration = _load_base_calibration(
+            calibration_path,
+            fixed_tag_mm=fixed_tag_mm,
+            boat_tag_mm=boat_tag_mm,
+        )
+        self._fixed_tag_size_m = (
+            float(fixed_tag_mm) / 1000.0
+            if fixed_tag_mm is not None and fixed_tag_mm > 0
+            else _infer_fixed_tag_size_m(self._base_calibration)
+        )
+        self._floor_z_m = _infer_floor_z_m(self._base_calibration)
         anchor_xy = {
             int(tid): (float(corners[:, 0].mean()), float(corners[:, 1].mean()))
             for tid, corners in self._base_calibration.world_tags.items()
         }
-        self._world_map = GlobalWorldMap(tank_radius_m=0.60, anchor_world_xy=anchor_xy)
+        self._world_map = GlobalWorldMap(tank_radius_m=0.60, anchor_world_xy=anchor_xy, target_static=True)
+        self._map_builder: StaticMapBuilder | None = None
+        self._map_scan_status: dict[str, object] = {
+            "state": "scanning" if scan_once else "idle",
+            "frame_count": 0,
+            "covisible_frames": 0,
+            "seen_tag_ids": [],
+            "co_visible_edges": [],
+            "rms_px": None,
+            "servo_rms_deg": None,
+            "error": None,
+        }
+        self._last_scan_completed_seq: int = 0
+        self._pending_freeze_map: bool = False
+        self._pending_unfreeze_map: bool = False
+        self._pending_reset_builder: bool = False
         self._last_cal_servo: tuple[float, float] | None = None
         self._last_cal_count: int = 0
         self._recal_interval_s = max(0.2, float(recalibrate_interval_s))
@@ -1216,6 +1397,8 @@ class CameraWorker:
             target_id=max(0, int(track_tag)),
             enabled=initial_track_enabled,
             patrol_enabled=patrol_enabled,
+            scan_once_enabled=scan_once,
+            patrol_dwell_s=0.75 if scan_once else 0.45,
         )
         self._model_load_gen = 0
         self._model_loading = False
@@ -1283,12 +1466,54 @@ class CameraWorker:
             "boat_pose": None,
             "target_pose": None,
             "world_map": self._world_map.snapshot(),
+            "map_scan": dict(self._map_scan_status),
             "tracking": self._tracker.snapshot(),
             "vision_bridge": self._publisher.snapshot(),
             "recording": self._recording_snapshot(),
             "error": None,
         }
         self._loaded_models: dict[tuple[str, str, tuple[str, ...] | None], object] = {}
+
+    def _build_and_freeze_map_locked(self) -> dict[str, object]:
+        builder = self._map_builder
+        vision = self._vision
+        if builder is None or vision is None:
+            self._map_scan_status = {
+                **self._map_scan_status,
+                "state": "error",
+                "error": "비전 캘리브레이션이 아직 초기화되지 않았습니다.",
+            }
+            return dict(self._map_scan_status)
+        prog = builder.progress()
+        frozen = builder.build()
+        if frozen is None:
+            self._map_scan_status = {
+                "state": "error",
+                "frame_count": prog["frame_count"],
+                "covisible_frames": prog["covisible_frames"],
+                "seen_tag_ids": prog["seen_tag_ids"],
+                "co_visible_edges": prog["co_visible_edges"],
+                "rms_px": None,
+                "servo_rms_deg": None,
+                "error": "2개 이상 동시 관측된 바닥 태그가 부족해 글로벌 맵 동결에 실패했습니다.",
+            }
+            return dict(self._map_scan_status)
+        vision.apply_frozen_map(frozen)
+        self._world_map.set_frozen_static_map(frozen)
+        self._last_cal_count = int(vision.calibration_count)
+        self._force_recalibrate = False
+        servo_rms = frozen.servo_kinematics.rms_deg if frozen.servo_kinematics is not None else None
+        self._map_scan_status = {
+            "state": "frozen",
+            "frame_count": frozen.frame_count,
+            "covisible_frames": prog["covisible_frames"],
+            "seen_tag_ids": frozen.mapped_ids,
+            "co_visible_edges": [list(e) for e in frozen.co_visible_edges],
+            "rms_px": frozen.rms_px,
+            "servo_rms_deg": servo_rms,
+            "error": None,
+        }
+        return dict(self._map_scan_status)
 
     def _recording_snapshot(self) -> dict:
         with self._lock:
@@ -1475,6 +1700,9 @@ class CameraWorker:
         patrol_enabled: bool | None = None,
         patrol_dwell_s: float | None = None,
         reset_world_map: bool = False,
+        start_map_scan: bool = False,
+        freeze_map: bool = False,
+        unfreeze_map: bool = False,
         track_tag: int | None = None,
         invert_pan: bool | None = None,
         invert_tilt: bool | None = None,
@@ -1491,10 +1719,36 @@ class CameraWorker:
     ) -> dict:
         valid_keys = {entry["key"] for entry in self._models}
         hold_only_arg: bool | None = None
+        scan_once_arg: bool | None = None
         if reset_world_map:
             self._world_map.reset()
             with self._lock:
                 self._status["world_map"] = self._world_map.snapshot()
+        if start_map_scan:
+            unfreeze_map = True
+            scan_once_arg = True
+            patrol_dwell_s = patrol_dwell_s if patrol_dwell_s is not None else 0.75
+        if unfreeze_map:
+            self._world_map.unfreeze_static_map()
+            if self._vision is not None:
+                self._vision.unfreeze_map()
+            with self._lock:
+                self._pending_unfreeze_map = True
+                self._pending_reset_builder = True
+                if start_map_scan:
+                    self._map_scan_status = {
+                        "state": "scanning",
+                        "frame_count": 0,
+                        "covisible_frames": 0,
+                        "seen_tag_ids": [],
+                        "co_visible_edges": [],
+                        "rms_px": None,
+                        "servo_rms_deg": None,
+                        "error": None,
+                    }
+        if freeze_map:
+            with self._lock:
+                self._pending_freeze_map = True
         if calibration_locked is not None and not isinstance(calibration_locked, bool):
             raise ValueError("calibration_locked must be a boolean")
         if record_enabled is not None and not isinstance(record_enabled, bool):
@@ -1594,6 +1848,7 @@ class CameraWorker:
         tracking = self._tracker.configure(
             enabled=track_enabled,
             patrol_enabled=patrol_enabled,
+            scan_once=scan_once_arg,
             patrol_dwell_s=patrol_dwell_s,
             hold_only=hold_only_arg,
             target_id=track_tag,
@@ -1606,6 +1861,8 @@ class CameraWorker:
             recenter=recenter,
         )
         world_map_snap = self._world_map.snapshot()
+        with self._lock:
+            map_scan_snap = dict(self._map_scan_status)
         return {
             "model": pending_model,
             "camera": pending_cam,
@@ -1615,6 +1872,7 @@ class CameraWorker:
             "calibration_locked": cal_locked_state,
             "tracking": tracking,
             "world_map": world_map_snap,
+            "map_scan": map_scan_snap,
             "recording": rec_snap,
         }
 
@@ -1859,6 +2117,15 @@ class CameraWorker:
                             servo_tilt_deg=servo_tilt_pre,
                         )
                         self._vision_size = (w, h)
+                        self._map_builder = StaticMapBuilder(
+                            scaled.camera_matrix,
+                            scaled.dist_coeffs,
+                            fixed_tag_size_m=self._fixed_tag_size_m,
+                            water_z_m=scaled.water_z_m,
+                            floor_z_m=self._floor_z_m,
+                            expected_tag_ids=tuple(sorted(scaled.world_tags.keys())),
+                            tank_radius_m=0.60,
+                        )
                     tag_corners: dict[int, np.ndarray] = {}
                     if ids is not None:
                         seen_tags: set[int] = set()
@@ -1873,7 +2140,68 @@ class CameraWorker:
                         force_recal = self._force_recalibrate
                         self._force_recalibrate = False
                         cal_locked = self._calibration_locked
+                        req_freeze = self._pending_freeze_map
+                        self._pending_freeze_map = False
+                        req_unfreeze = self._pending_unfreeze_map
+                        self._pending_unfreeze_map = False
+                        req_reset_builder = self._pending_reset_builder
+                        self._pending_reset_builder = False
+
+                    if req_reset_builder and self._map_builder is not None:
+                        self._map_builder.reset()
+                    if req_unfreeze:
+                        self._vision.unfreeze_map()
+                        self._world_map.unfreeze_static_map()
+                        self._last_cal_count = int(self._vision.calibration_count)
+                        if not track_snap_pre.get("scan_once_enabled"):
+                            self._map_scan_status = {
+                                **self._map_scan_status,
+                                "state": "idle",
+                                "rms_px": None,
+                                "servo_rms_deg": None,
+                                "error": None,
+                            }
+
+                    target_px = _extract_target_pixel(last_result, tag_corners, rule_box=pink_box, frame_size=(w, h))
+                    servo_moving = (
+                        abs(float(track_snap_pre.get("vel_pan_dps", 0.0))) > 2.5
+                        or abs(float(track_snap_pre.get("vel_tilt_dps", 0.0))) > 2.5
+                    )
                     visible_anchor_ids = sorted(self._vision.calibration.world_tags.keys() & tag_corners.keys())
+
+                    if (
+                        self._map_builder is not None
+                        and not self._vision._map_frozen
+                        and bool(track_snap_pre.get("settled", True))
+                        and not servo_moving
+                        and servo_pan_pre is not None
+                        and servo_tilt_pre is not None
+                        and visible_anchor_ids
+                        and (bool(track_snap_pre.get("scan_once_enabled")) or bool(track_snap_pre.get("patrol_enabled")))
+                    ):
+                        self._map_builder.add_frame(
+                            ScanFrame(
+                                pan_deg=servo_pan_pre,
+                                tilt_deg=servo_tilt_pre,
+                                tag_corners=tag_corners,
+                                target_px=target_px,
+                                timestamp_s=t0,
+                            )
+                        )
+                        prog = self._map_builder.progress()
+                        self._map_scan_status = {
+                            **self._map_scan_status,
+                            "state": "scanning" if track_snap_pre.get("scan_once_enabled") else "collecting",
+                            **prog,
+                        }
+
+                    scan_seq_now = int(track_snap_pre.get("scan_completed_seq", 0))
+                    scan_just_completed = scan_seq_now > self._last_scan_completed_seq
+                    if scan_just_completed:
+                        self._last_scan_completed_seq = scan_seq_now
+                    if scan_just_completed or req_freeze:
+                        self._build_and_freeze_map_locked()
+
                     servo_delta_deg = 0.0
                     if self._last_cal_servo is not None and servo_pan_pre is not None and servo_tilt_pre is not None:
                         servo_delta_deg = max(
@@ -1891,13 +2219,15 @@ class CameraWorker:
                         and servo_tilt_pre is not None
                     ):
                         self._vision.update_locked_servo_angles(servo_pan_pre, servo_tilt_pre)
-                    target_px = _extract_target_pixel(last_result, tag_corners, rule_box=pink_box, frame_size=(w, h))
+                    prev_cal_count = self._last_cal_count
                     vision_est = self._vision.estimate_frame(
                         tag_corners,
                         target_px,
                         now_s=t0,
                         force_recalibrate=force_recal,
                         refresh_rotation=refresh_rot,
+                        servo_pan_deg=servo_pan_pre,
+                        servo_tilt_deg=servo_tilt_pre,
                     )
                     if (
                         cal_locked
@@ -1907,17 +2237,18 @@ class CameraWorker:
                     ):
                         self._vision.update_locked_servo_angles(servo_pan_pre, servo_tilt_pre)
                     cal_info = vision_est["calibration"]
-                    if cal_info["count"] != self._last_cal_count:
+                    cal_updated_this_frame = int(cal_info["count"]) != prev_cal_count
+                    if cal_updated_this_frame:
                         self._last_cal_count = int(cal_info["count"])
                         if servo_pan_pre is not None and servo_tilt_pre is not None:
                             self._last_cal_servo = (servo_pan_pre, servo_tilt_pre)
-                    reproj_ok = cal_info.get("reproj_px") is None or float(cal_info["reproj_px"]) <= 12.0
-                    mount_ready = bool(cal_info.get("mount_fixed") or cal_locked or len(visible_anchor_ids) >= 2)
-                    projection_valid = bool(
-                        cal_info["calibrated"]
-                        and mount_ready
-                        and reproj_ok
-                        and (visible_anchor_ids or cal_locked or servo_delta_deg <= 2.0)
+                    projection_valid = compute_projection_valid(
+                        cal_info,
+                        visible_anchor_ids=visible_anchor_ids,
+                        cal_updated_this_frame=cal_updated_this_frame,
+                        servo_delta_deg=servo_delta_deg,
+                        servo_moving=servo_moving,
+                        cal_locked=cal_locked,
                     )
                     cam_pose = cal_info.get("camera_pose")
                     boat_pose = vision_est["boat"]
@@ -2066,6 +2397,7 @@ class CameraWorker:
                             "boat_pose": boat_pose,
                             "target_pose": target_pose,
                             "world_map": world_map_snap,
+                            "map_scan": dict(self._map_scan_status),
                             "tracking": track_snap,
                             "vision_bridge": self._publisher.snapshot(),
                             "recording": rec_snap,
@@ -2199,6 +2531,9 @@ class CameraRequestHandler(BaseHTTPRequestHandler):
                 raise ValueError("recalibrate must be a boolean")
             if "reset_world_map" in body and not isinstance(body["reset_world_map"], bool):
                 raise ValueError("reset_world_map must be a boolean")
+            for bool_field in ("start_map_scan", "freeze_map", "unfreeze_map"):
+                if bool_field in body and not isinstance(body[bool_field], bool):
+                    raise ValueError(f"{bool_field} must be a boolean")
             updated = self.server.worker.update_config(
                 model=body.get("model"),
                 camera=body.get("camera"),
@@ -2208,6 +2543,9 @@ class CameraRequestHandler(BaseHTTPRequestHandler):
                 patrol_enabled=body.get("patrol_enabled"),
                 patrol_dwell_s=body.get("patrol_dwell_s"),
                 reset_world_map=bool(body.get("reset_world_map", False)),
+                start_map_scan=bool(body.get("start_map_scan", False)),
+                freeze_map=bool(body.get("freeze_map", False)),
+                unfreeze_map=bool(body.get("unfreeze_map", False)),
                 track_tag=track_tag,
                 invert_pan=invert_pan,
                 invert_tilt=invert_tilt,
@@ -2251,6 +2589,9 @@ def main() -> None:
     parser.add_argument("--recal-interval", type=float, default=0.25, help="periodic E/W/S/N recalibration period in seconds")
     parser.add_argument("--track-tag", type=int, default=0, help="AprilTag ID to auto-track with Pan-Tilt (-1 to disable, default: 0)")
     parser.add_argument("--patrol", action="store_true", help="Sweep E/W/S/N continuously to maintain the global world map")
+    parser.add_argument("--scan-once", action="store_true", help="Run one initial E/W/S/N Pose-Graph scan, freeze static map, then track Boat ID #0")
+    parser.add_argument("--fixed-tag-mm", type=float, default=None, help="Physical side length (mm) of fixed floor tags 1..4")
+    parser.add_argument("--boat-tag-mm", type=float, default=None, help="Physical side length (mm) of boat tag #0")
     parser.add_argument("--api-url", default=None, help="optional bridge /api/vision URL (auto-probed if omitted)")
     parser.add_argument(
         "--sessions-dir",
@@ -2271,6 +2612,9 @@ def main() -> None:
         api_url=args.api_url,
         track_tag=args.track_tag,
         patrol_enabled=args.patrol,
+        scan_once=args.scan_once,
+        fixed_tag_mm=args.fixed_tag_mm,
+        boat_tag_mm=args.boat_tag_mm,
         sessions_dir=args.sessions_dir,
         rotate_deg=args.rotate,
     )

@@ -9,8 +9,14 @@ type CameraPoseMetric = { x_m: number; y_m: number; z_m: number; pan_deg: number
 type CalibrationInfo = {
   calibrated: boolean;
   locked?: boolean;
+  map_frozen?: boolean;
+  update_mode?: string;
+  servo_model_ready?: boolean;
+  servo_model_rms_deg?: number | null;
+  frozen_rms_px?: number | null;
   mount_fixed?: boolean;
   learned_anchors?: number[];
+  learned_anchor_xy?: Record<string, [number, number]>;
   anchor_tags: number[];
   anchor_count: number;
   visible_anchor_tags?: number[];
@@ -39,6 +45,8 @@ type RecordingInfo = {
 type TrackingInfo = {
   enabled: boolean;
   patrol_enabled?: boolean;
+  scan_once_enabled?: boolean;
+  scan_once_progress?: string;
   patrol_sector?: string | null;
   patrol_waypoint_index?: number;
   patrol_waypoint_count?: number;
@@ -89,11 +97,23 @@ type WorldMapEntity = {
 };
 type WorldMapInfo = {
   tank_radius_m: number;
+  map_frozen?: boolean;
+  static_map_rms_px?: number | null;
   mapped_anchors: number[];
   coverage_pct: number;
   anchors: Record<string, WorldMapAnchor>;
   boat: WorldMapEntity | null;
   target: WorldMapEntity | null;
+};
+type MapScanInfo = {
+  state: 'idle' | 'scanning' | 'collecting' | 'frozen' | 'error' | string;
+  frame_count: number;
+  covisible_frames: number;
+  seen_tag_ids: number[];
+  co_visible_edges: [number, number][];
+  rms_px: number | null;
+  servo_rms_deg: number | null;
+  error: string | null;
 };
 type CameraStatus = {
   running: boolean;
@@ -114,6 +134,7 @@ type CameraStatus = {
   boat_pose?: BoatPoseMetric | null;
   target_pose?: TargetPoseMetric | null;
   world_map?: WorldMapInfo | null;
+  map_scan?: MapScanInfo | null;
   tracking?: TrackingInfo | null;
   recording?: RecordingInfo | null;
   error: string | null;
@@ -152,6 +173,9 @@ export function CameraYoloPanel({ compact = false }: { compact?: boolean } = {})
     track_enabled?: boolean;
     patrol_enabled?: boolean;
     reset_world_map?: boolean;
+    start_map_scan?: boolean;
+    freeze_map?: boolean;
+    unfreeze_map?: boolean;
     track_tag?: number;
     invert_pan?: boolean;
     invert_tilt?: boolean;
@@ -693,27 +717,92 @@ export function CameraYoloPanel({ compact = false }: { compact?: boolean } = {})
   );
 
   const worldMap = status.world_map ?? null;
+  const mapScan = status.map_scan ?? null;
+  const cal = status.calibration;
+  const mapFrozen = Boolean(cal?.map_frozen || worldMap?.map_frozen);
   const worldMapCard = (
     <div className={`rounded-xl border border-slate-200 bg-slate-50 ${compact ? 'p-3' : 'p-4'} space-y-2`}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
           <Compass className="h-4 w-4 text-indigo-700" />
-          글로벌 좌표계 실시간 매핑
+          글로벌 좌표계 · 정적 맵 동결
         </h3>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {mapFrozen ? (
+            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 font-mono text-[11px] font-bold text-emerald-900">
+              <Lock className="h-3 w-3" />
+              MAP FROZEN
+            </span>
+          ) : mapScan?.state === 'scanning' ? (
+            <span className="rounded-full bg-amber-100 px-2 py-0.5 font-mono text-[11px] font-bold text-amber-900">
+              스캔 중 ({status.tracking?.scan_once_progress ?? `${mapScan.frame_count}`})
+            </span>
+          ) : null}
           <span className="rounded-full bg-indigo-100 px-2 py-0.5 font-mono text-[11px] font-bold text-indigo-900">
             {worldMap ? `${worldMap.coverage_pct}% (${worldMap.mapped_anchors.length}/4)` : '—'}
           </span>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          data-testid="start-map-scan-btn"
+          disabled={switching}
+          onClick={() => void updateConfig({ start_map_scan: true })}
+          className="inline-flex items-center gap-1 rounded border border-indigo-700 bg-indigo-700 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-indigo-800 cursor-pointer"
+        >
+          <RotateCcw className="h-3 w-3" />
+          1회 맵 보정·동결
+        </button>
+        {!mapFrozen ? (
+          <button
+            type="button"
+            disabled={switching || !mapScan || mapScan.covisible_frames < 1}
+            onClick={() => void updateConfig({ freeze_map: true })}
+            className="inline-flex items-center gap-1 rounded border border-emerald-700 bg-white px-2 py-0.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-50 cursor-pointer disabled:opacity-45"
+          >
+            <Lock className="h-3 w-3" />
+            즉시 동결
+          </button>
+        ) : (
           <button
             type="button"
             disabled={switching}
-            onClick={() => void updateConfig({ reset_world_map: true })}
-            className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+            onClick={() => void updateConfig({ unfreeze_map: true })}
+            className="inline-flex items-center gap-1 rounded border border-amber-600 bg-white px-2 py-0.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-50 cursor-pointer"
           >
-            맵 초기화
+            <Unlock className="h-3 w-3" />
+            동결 해제
           </button>
-        </div>
+        )}
+        <button
+          type="button"
+          disabled={switching}
+          onClick={() => void updateConfig({ reset_world_map: true })}
+          className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+        >
+          맵 초기화
+        </button>
       </div>
+
+      {(cal?.frozen_rms_px != null || cal?.servo_model_ready || mapScan?.error) && (
+        <div className="font-mono text-[11px] text-slate-600 space-y-0.5">
+          {cal?.frozen_rms_px != null && (
+            <p>
+              Pose-Graph RMS <strong>{cal.frozen_rms_px.toFixed(2)}px</strong>
+              {' · '}서보 모델{' '}
+              <strong>
+                {cal.servo_model_ready && cal.servo_model_rms_deg != null
+                  ? `OK (${cal.servo_model_rms_deg.toFixed(2)}°)`
+                  : '미보정'}
+              </strong>
+              {cal.update_mode ? ` · 모드 ${cal.update_mode}` : ''}
+            </p>
+          )}
+          {mapScan?.error && <p className="font-sans font-semibold text-rose-700">{mapScan.error}</p>}
+        </div>
+      )}
 
       {worldMap ? (
         <>

@@ -33,6 +33,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+try:
+    from .pose_graph import FrozenStaticMap, ServoKinematics
+except ImportError:
+    from pose_graph import FrozenStaticMap, ServoKinematics
+
 
 def _array(value, shape, label):
     array = np.asarray(value, dtype=np.float64)
@@ -244,6 +249,7 @@ class _LocatedBoat:
 
 class BoatVision:
     def __init__(self, calibration, *, recalibrate_interval_s: float = 0.0, static_mount: bool = True):
+        self._initial_calibration = calibration
         self.calibration = calibration
         self.recalibrate_interval_s = max(0.0, float(recalibrate_interval_s))
         self.static_mount = bool(static_mount)
@@ -268,6 +274,51 @@ class BoatVision:
         self._calibration_locked: bool = False
         self._locked_base_camera: tuple[np.ndarray, np.ndarray] | None = None
         self._locked_base_servo: tuple[float, float] | None = None
+        self._map_frozen: bool = False
+        self._servo_kinematics: ServoKinematics | None = None
+        self._last_update_mode: str = "none"
+        self._frozen_rms_px: float | None = None
+
+    def apply_frozen_map(self, frozen_map: FrozenStaticMap) -> None:
+        """Lock fixed tank tags, camera mount center, and servo kinematics from StaticMapBuilder."""
+        cal = self.calibration
+        frozen_tags = {int(tid): pts.copy() for tid, pts in frozen_map.world_tags.items()}
+        self.calibration = Calibration(
+            cal.frame_size_px,
+            cal.camera_matrix,
+            cal.dist_coeffs,
+            frozen_tags,
+            cal.boat_id,
+            cal.boat_tag_size_m,
+            cal.boat_forward_yaw_deg,
+            cal.boat_reference_offset_m,
+            cal.water_z_m,
+            cal.tag_family,
+            cal.max_reprojection_error_px,
+            cal.tank_bounds_xy_m,
+        )
+        self._map_frozen = True
+        self._fixed_mount_center = frozen_map.mount_center.copy()
+        self._mount_samples = [frozen_map.mount_center.copy()]
+        self._learned_world_tags = {int(tid): pts.copy() for tid, pts in frozen_tags.items()}
+        self._servo_kinematics = frozen_map.servo_kinematics
+        self._frozen_rms_px = float(frozen_map.rms_px)
+        self._last_rms_px = float(frozen_map.rms_px)
+        self._last_anchor_ids = sorted(frozen_tags.keys())
+        self._last_calibrated_at = time.monotonic()
+        if self._servo_kinematics is not None:
+            base_wfc = self._servo_kinematics.base_wfc.copy()
+            self._cached_camera = (base_wfc, self._fixed_mount_center.copy())
+            self._last_update_mode = "servo_kinematics"
+        self.calibration_count += 1
+
+    def unfreeze_map(self) -> None:
+        """Unlock static map so online multi-tag calibration can run again."""
+        self._map_frozen = False
+        self._servo_kinematics = None
+        self._frozen_rms_px = None
+        self._last_update_mode = "none"
+        self.calibration = self._initial_calibration
 
     def set_calibration_locked(
         self,
@@ -294,6 +345,10 @@ class BoatVision:
 
     def update_locked_servo_angles(self, pan_deg: float, tilt_deg: float) -> None:
         """Rotate locked camera orientation around a fixed mount position using live servo deltas."""
+        if self._map_frozen and self._servo_kinematics is not None and self._fixed_mount_center is not None:
+            wfc = self._servo_kinematics.predict_wfc(pan_deg, tilt_deg)
+            self._cached_camera = (wfc, self._fixed_mount_center.copy())
+            return
         if not self._calibration_locked:
             return
         if self._locked_base_camera is None:
@@ -627,11 +682,21 @@ class BoatVision:
             placement_status = "ok"
         else:
             placement_status = "partial"
+        learned_anchor_xy = {
+            str(tid): [round(float(pts[:, 0].mean()), 4), round(float(pts[:, 1].mean()), 4)]
+            for tid, pts in sorted(self._learned_world_tags.items())
+        }
         return {
             "calibrated": self._cached_camera is not None,
             "locked": self._calibration_locked,
+            "map_frozen": self._map_frozen,
+            "update_mode": self._last_update_mode,
+            "servo_model_ready": self._servo_kinematics is not None,
+            "servo_model_rms_deg": self._servo_kinematics.rms_deg if self._servo_kinematics is not None else None,
+            "frozen_rms_px": round(self._frozen_rms_px, 2) if self._frozen_rms_px is not None else None,
             "mount_fixed": self._fixed_mount_center is not None,
             "learned_anchors": sorted(self._learned_world_tags.keys()),
+            "learned_anchor_xy": learned_anchor_xy,
             "anchor_tags": list(self._last_anchor_ids),
             "anchor_count": len(self._last_anchor_ids),
             "visible_anchor_tags": visible,
@@ -645,17 +710,70 @@ class BoatVision:
             "camera_pose": camera_pose,
         }
 
-    def calibrate_camera(self, tag_corners, *, now_s: float | None = None, force: bool = False, refresh_rotation: bool = False):
+    def calibrate_camera(
+        self,
+        tag_corners,
+        *,
+        now_s: float | None = None,
+        force: bool = False,
+        refresh_rotation: bool = False,
+        servo_pan_deg: float | None = None,
+        servo_tilt_deg: float | None = None,
+    ):
         """Calibrate camera extrinsics while keeping static mount position fixed once multi-tag anchored."""
         now = time.monotonic() if now_s is None else now_s
         cal = self.calibration
         ids = sorted(cal.world_tags.keys() & tag_corners.keys())
         self._last_visible_anchors = ids
         if force:
+            if self._map_frozen:
+                self.unfreeze_map()
+                cal = self.calibration
+                ids = sorted(cal.world_tags.keys() & tag_corners.keys())
+                self._last_visible_anchors = ids
             self._fixed_mount_center = None
             self._mount_samples.clear()
             self._learned_world_tags.clear()
+
+        if self._map_frozen and self._fixed_mount_center is not None and not force:
+            frozen_ids = sorted(self._learned_world_tags.keys() & tag_corners.keys())
+            if frozen_ids:
+                try:
+                    pixels = np.vstack(
+                        [_array(tag_corners[tag], (4, 2), f"visible tag {tag}") for tag in frozen_ids]
+                    )
+                    points = np.vstack([self._learned_world_tags[tag] for tag in frozen_ids])
+                    rot_res = self._solve_rotation_fixed_center(self._fixed_mount_center, points, pixels)
+                except (TypeError, ValueError):
+                    rot_res = None
+                if rot_res is not None:
+                    wfc_f, rms_f = rot_res
+                    max_rot_rms = min(12.0, float(cal.max_reprojection_error_px))
+                    if float(wfc_f[2, 1]) < 0.25 and rms_f <= max_rot_rms:
+                        self._cached_camera = (wfc_f, self._fixed_mount_center.copy())
+                        self._last_calibrated_at = now
+                        self._last_anchor_ids = frozen_ids
+                        self._last_rms_px = rms_f
+                        self.calibration_count += 1
+                        self._last_update_mode = "anchor_svd"
+                        return self._cached_camera
+            if (
+                self._servo_kinematics is not None
+                and servo_pan_deg is not None
+                and servo_tilt_deg is not None
+            ):
+                wfc_k = self._servo_kinematics.predict_wfc(servo_pan_deg, servo_tilt_deg)
+                self._cached_camera = (wfc_k, self._fixed_mount_center.copy())
+                self._last_calibrated_at = now
+                self._last_anchor_ids = []
+                self._last_rms_px = None
+                self._last_update_mode = "servo_kinematics"
+                return self._cached_camera
+            self._last_update_mode = "stale"
+            return self._cached_camera
+
         if self._calibration_locked and self._cached_camera is not None and not force:
+            self._last_update_mode = "locked"
             return self._cached_camera
         due = (
             force
@@ -668,6 +786,7 @@ class BoatVision:
         )
         if ids and due:
             chosen: tuple[np.ndarray, np.ndarray, float] | None = None
+            update_mode = "none"
             try:
                 if self.static_mount and self._fixed_mount_center is not None:
                     if len(ids) >= 2:
@@ -687,6 +806,7 @@ class BoatVision:
                         rot_res = self._solve_rotation_fixed_center(self._fixed_mount_center, points, pixels)
                         if rot_res is not None:
                             chosen = (rot_res[0], self._fixed_mount_center.copy(), rot_res[1])
+                            update_mode = "anchor_svd"
                     else:
                         obs_px = _array(tag_corners[ids[0]], (4, 2), f"visible tag {ids[0]}")
                         rot1 = self._solve_single_tag_rotation_fixed_center(self._fixed_mount_center, ids[0], obs_px)
@@ -699,6 +819,7 @@ class BoatVision:
                                 if ids[0] not in self._learned_world_tags and rms1 <= min(8.0, max_rot_rms):
                                     self._learned_world_tags[ids[0]] = pts1.copy()
                                 chosen = (wfc1, self._fixed_mount_center.copy(), rms1)
+                                update_mode = "anchor_svd"
                 else:
                     if len(ids) == 1:
                         obs_px = _array(tag_corners[ids[0]], (4, 2), f"visible tag {ids[0]}")
@@ -712,6 +833,7 @@ class BoatVision:
                                 )
                             else:
                                 chosen = min(candidates, key=lambda cand: cand[2])
+                            update_mode = "single_tag"
                     else:
                         mt = self._best_multitag_solution(tag_corners, ids)
                         if mt is not None:
@@ -721,6 +843,7 @@ class BoatVision:
                                 self._mount_samples = [center_m.copy()]
                                 self._learned_world_tags.update({tid: pts.copy() for tid, pts in learned_m.items()})
                             chosen = (wfc_m, center_m.copy(), rms_m)
+                            update_mode = "multitag"
             except (TypeError, ValueError):
                 chosen = None
 
@@ -730,11 +853,13 @@ class BoatVision:
                 self._last_calibrated_at = now
                 self._last_anchor_ids = ids
                 self._last_rms_px = rms
+                self._last_update_mode = update_mode
                 self.calibration_count += 1
                 if self._calibration_locked:
                     self._locked_base_camera = (world_from_camera.copy(), camera_center.copy())
                     self._locked_base_servo = None
                 return self._cached_camera
+            self._last_update_mode = "stale"
         return self._cached_camera
 
     def estimate(self, tag_corners, target_pixel_xy):
@@ -770,11 +895,19 @@ class BoatVision:
         now_s: float | None = None,
         force_recalibrate: bool = False,
         refresh_rotation: bool = False,
+        servo_pan_deg: float | None = None,
+        servo_tilt_deg: float | None = None,
     ):
         """Periodically calibrate from E/W/S/N tags and return boat + target poses independently."""
         now = time.monotonic() if now_s is None else now_s
+        prev_count = self.calibration_count
         camera = self.calibrate_camera(
-            tag_corners, now_s=now, force=force_recalibrate, refresh_rotation=refresh_rotation
+            tag_corners,
+            now_s=now,
+            force=force_recalibrate,
+            refresh_rotation=refresh_rotation,
+            servo_pan_deg=servo_pan_deg,
+            servo_tilt_deg=servo_tilt_deg,
         )
         boat_payload = None
         target_payload = None
@@ -792,6 +925,9 @@ class BoatVision:
                     target_payload = {"x_m": round(xy[0], 4), "y_m": round(xy[1], 4)}
         return {
             "calibration": self.calibration_status(now_s=now),
+            "pose_fresh": bool(
+                self.calibration_count != prev_count or self._last_update_mode == "servo_kinematics"
+            ),
             "boat": boat_payload,
             "target": target_payload,
         }

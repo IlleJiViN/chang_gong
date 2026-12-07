@@ -131,6 +131,31 @@ class PoseFusionTests(unittest.TestCase):
         self.assertAlmostEqual(reobs['pose']['yaw_deg'], -30.0)
         self.assertAlmostEqual(reobs['target']['x_m'], -0.20)
 
+    def test_hydrodynamic_drag_converges_without_runaway_and_static_target_holds(self):
+        fusion = PoseFusion(
+            imu_fallback_ms=0,
+            target_hold_ms=30000,
+            kinematic_hold_ms=30000,
+            drag_tau_s=0.55,
+            static_target=True,
+        )
+        fusion.observe_vision(pose(0.0, 0.0, 0.0), {'x_m': 0.25, 'y_m': -0.10}, 1000, 1005)
+        fusion.observe_vision(pose(0.04, 0.0, 0.0), {'x_m': 0.26, 'y_m': -0.10}, 1100, 1105)
+        fusion.observe_vision(pose(0.08, 0.0, 0.0), {'x_m': 0.25, 'y_m': -0.10}, 1200, 1205)
+        snap_obs = fusion.snapshot(1205)
+        self.assertIsNotNone(snap_obs['velocity_xy_mps'])
+        self.assertAlmostEqual(snap_obs['pos_sigma_m'], 0.015)
+
+        # Lose camera while coasting -> exponential drag brings speed to 0 and converges to finite x (< 0.45m)
+        fusion.observe_vision(None, None, 1300, 1305)
+        snap_later = fusion.snapshot(11200)
+        self.assertEqual(snap_later['source'], 'imu_fallback')
+        self.assertLess(snap_later['pose']['speed_mps'], 0.01)
+        self.assertLess(snap_later['pose']['x_m'], 0.45)
+        self.assertGreater(snap_later['pos_sigma_m'], 0.08)
+        self.assertAlmostEqual(snap_later['target']['x_m'], 0.2525, delta=0.01)
+        self.assertAlmostEqual(snap_later['target']['y_m'], -0.10, delta=0.01)
+
 
 if __name__ == '__main__':
     unittest.main()

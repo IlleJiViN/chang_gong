@@ -151,3 +151,76 @@ test('PID integral resets on LOST_HOLD, WALL_ESCAPE, and ARRIVED', () => {
   assert.equal(arrived.nextState.integralDegSec, 0);
   assert.deepEqual(arrived.pidTerms, { p: 0, i: 0, d: 0 });
 });
+
+test('predictive coast cutoff stops throttle early when closing speed will glide to stopDistM', () => {
+  const out = computeMarineGuidance(
+    {
+      boat: { x_m: 0.0, y_m: 0.0, yaw_deg: 0, vx_mps: 0.22, vy_mps: 0, pose_source: 'camera', vision_age_ms: 15, pos_sigma_m: 0.015 },
+      target: { x_m: 0.36, y_m: 0.0 },
+      nowMs: 1000,
+    },
+    INITIAL_GUIDANCE_STATE,
+    { stopDistM: 0.24, dragTauSec: 0.55, latencySec: 0.12 },
+  );
+  assert.equal(out.phase, 'DECEL_COAST');
+  assert.equal(out.throttlePct, 0);
+  assert.ok(out.coastDistM > out.remainingDistM!);
+});
+
+test('active reverse brake engages after 500ms neutral when closing speed predicts collision', () => {
+  const highSpeedBoat = {
+    x_m: 0.0,
+    y_m: 0.0,
+    yaw_deg: 0,
+    vx_mps: 0.45,
+    vy_mps: 0,
+    pose_source: 'camera',
+    vision_age_ms: 10,
+    pos_sigma_m: 0.015,
+  };
+  const target = { x_m: 0.34, y_m: 0.0 }; // stopDistM=0.24 => dRem=0.10m, dCoast~0.30m -> triggers brake!
+
+  // Prior forward thrust -> first enters 500ms neutral wait (throttle=0)
+  const forwardState = { ...INITIAL_GUIDANCE_STATE, lastThrottleDir: 1, neutralSinceMs: null };
+  const wait0 = computeMarineGuidance(
+    { boat: highSpeedBoat, target, nowMs: 1000 },
+    forwardState,
+    { stopDistM: 0.24, directionChangeDelayMs: 500 },
+  );
+  assert.equal(wait0.throttlePct, 0);
+  assert.equal(wait0.phase, 'DECEL_COAST');
+
+  // After 520ms neutral elapsed -> reverse brake fires at -70%
+  const brake = computeMarineGuidance(
+    { boat: highSpeedBoat, target, nowMs: 1520 },
+    wait0.nextState,
+    { stopDistM: 0.24, directionChangeDelayMs: 500 },
+  );
+  assert.equal(brake.phase, 'ACTIVE_BRAKE');
+  assert.equal(brake.throttlePct, -70);
+  assert.equal(brake.rudderDeg, 0);
+});
+
+test('failsafe rejects imu_fallback or excessive pos_sigma_m instead of driving blind', () => {
+  const blindFallback = computeMarineGuidance(
+    {
+      boat: { x_m: 0.1, y_m: 0.1, yaw_deg: 0, pose_source: 'imu_fallback', pos_sigma_m: 0.15 },
+      target: { x_m: 0.3, y_m: 0.1 },
+      nowMs: 1000,
+    },
+    INITIAL_GUIDANCE_STATE,
+  );
+  assert.equal(blindFallback.phase, 'LOST_HOLD');
+  assert.equal(blindFallback.throttlePct, 0);
+
+  const highSigma = computeMarineGuidance(
+    {
+      boat: { x_m: 0.1, y_m: 0.1, yaw_deg: 0, pose_source: 'predicted', vision_age_ms: 150, pos_sigma_m: 0.12 },
+      target: { x_m: 0.3, y_m: 0.1 },
+      nowMs: 1000,
+    },
+    INITIAL_GUIDANCE_STATE,
+  );
+  assert.equal(highSigma.phase, 'LOST_HOLD');
+  assert.equal(highSigma.throttlePct, 0);
+});
