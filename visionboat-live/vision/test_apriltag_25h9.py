@@ -1,0 +1,900 @@
+import math
+import tempfile
+import unittest
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from boat_vision import BoatVision, Calibration
+from generate_tags import (
+    TAG_FAMILY,
+    build_a4_pages,
+    build_cardinal_layout,
+    flat_tag_corners,
+    render_checkerboard_a4,
+    render_tag_card,
+    write_grayscale_pdf,
+)
+from laptop_demo import annotate_tags, build_detector, build_parser
+from publish import observe
+
+
+def _detector_25h9():
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_25h9)
+    params = cv2.aruco.DetectorParameters()
+    params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    return cv2.aruco.ArucoDetector(dictionary, params)
+
+
+def _camera_look_at(eye, target, up=(0.0, 0.0, 1.0)):
+    eye_v = np.asarray(eye, dtype=np.float64)
+    target_v = np.asarray(target, dtype=np.float64)
+    up_v = np.asarray(up, dtype=np.float64)
+    z_cam = target_v - eye_v
+    z_cam /= np.linalg.norm(z_cam)
+    x_cam = np.cross(z_cam, up_v)
+    x_cam /= np.linalg.norm(x_cam)
+    y_cam = np.cross(z_cam, x_cam)
+    world_from_cam = np.column_stack((x_cam, y_cam, z_cam))
+    cam_from_world = world_from_cam.T
+    tvec = -cam_from_world @ eye_v
+    rvec, _ = cv2.Rodrigues(cam_from_world)
+    return rvec, tvec
+
+
+def _warp_marker_onto_frame(frame, dictionary, marker_id, world_corners, camera_matrix, rvec, tvec, *, scale=4):
+    side = 280  # divisible by 7 for 25h9's 7x7 grid
+    pad = 70
+    marker = cv2.aruco.generateImageMarker(dictionary, marker_id, side)
+    tile = np.full((side + 2 * pad, side + 2 * pad), 255, dtype=np.uint8)
+    tile[pad : pad + side, pad : pad + side] = marker
+    tile_bgr = cv2.cvtColor(tile, cv2.COLOR_GRAY2BGR)
+
+    hi_matrix = camera_matrix.copy()
+    hi_matrix[:2, :2] *= scale
+    hi_matrix[:2, 2] = camera_matrix[:2, 2] * scale + (scale - 1) / 2.0
+    pts_3d = np.asarray(world_corners, dtype=np.float64)
+    projected_tag, _ = cv2.projectPoints(pts_3d, rvec, tvec, hi_matrix, np.zeros(4))
+    dst_tag = projected_tag.reshape(4, 2).astype(np.float32)
+    src_tag = np.array(
+        [
+            [pad - 0.5, pad - 0.5],
+            [pad + side - 0.5, pad - 0.5],
+            [pad + side - 0.5, pad + side - 0.5],
+            [pad - 0.5, pad + side - 0.5],
+        ],
+        dtype=np.float32,
+    )
+    homography = cv2.getPerspectiveTransform(src_tag, dst_tag)
+    hi_w, hi_h = frame.shape[1] * scale, frame.shape[0] * scale
+    warped_hi = cv2.warpPerspective(
+        tile_bgr,
+        homography,
+        (hi_w, hi_h),
+        flags=cv2.INTER_AREA,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(220, 220, 220),
+    )
+    warped = cv2.resize(warped_hi, (frame.shape[1], frame.shape[0]), interpolation=cv2.INTER_AREA)
+    outer_src = np.array(
+        [[[0.0, 0.0], [tile.shape[1] - 1.0, 0.0], [tile.shape[1] - 1.0, tile.shape[0] - 1.0], [0.0, tile.shape[0] - 1.0]]],
+        dtype=np.float32,
+    )
+    dst_pts = (cv2.perspectiveTransform(outer_src, homography).reshape(4, 2) - (scale - 1) / 2.0) / scale
+    mask = np.zeros((frame.shape[0], frame.shape[1]), dtype=np.uint8)
+    cv2.fillConvexPoly(mask, np.round(dst_pts).astype(np.int32), 255)
+    frame[mask == 255] = warped[mask == 255]
+
+
+class AprilTag25h9Test(unittest.TestCase):
+    def test_calibration_defaults_to_25h9_and_validates_id_range(self):
+        data = {
+            "frame_size_px": [1280, 720],
+            "camera_matrix": [[900.0, 0.0, 640.0], [0.0, 900.0, 360.0], [0.0, 0.0, 1.0]],
+            "dist_coeffs": [],
+            "world_tags": {
+                "1": flat_tag_corners((0.6, 0.0, 0.08), 0.08),
+                "2": flat_tag_corners((-0.6, 0.0, 0.08), 0.08),
+                "3": flat_tag_corners((0.0, -0.6, 0.08), 0.08),
+                "4": flat_tag_corners((0.0, 0.6, 0.08), 0.08),
+            },
+            "boat": {"id": 0, "tag_size_m": 0.06},
+        }
+        cal = Calibration.from_dict(data)
+        self.assertEqual(cal.tag_family, TAG_FAMILY)
+        self.assertEqual(sorted(cal.world_tags.keys()), [1, 2, 3, 4])
+        self.assertEqual(cal.boat_id, 0)
+
+        bad_id = {**data, "boat": {"id": 35, "tag_size_m": 0.06}}
+        with self.assertRaisesRegex(ValueError, "valid for the tag family"):
+            Calibration.from_dict(bad_id)
+
+    def test_rendered_tag_cards_decode_exact_id_and_bbox(self):
+        detector = _detector_25h9()
+        cases = [
+            (0, 60.0, "BOAT PRIMARY", True),
+            (0, 50.0, "BOAT COMPACT", True),
+            (1, 80.0, "EAST (+X)", False),
+            (2, 80.0, "WEST (-X)", False),
+            (3, 80.0, "SOUTH (-Y)", False),
+            (4, 80.0, "NORTH (+Y)", False),
+            (20, 60.0, "TARGET (OPTIONAL)", False),
+        ]
+        for tag_id, size_mm, title, is_boat in cases:
+            with self.subTest(tag_id=tag_id, size_mm=size_mm):
+                card, (x0, y0, x1, y1) = render_tag_card(tag_id, size_mm, title, is_boat=is_boat)
+                corners, ids, _ = detector.detectMarkers(card)
+                self.assertIsNotNone(ids)
+                self.assertEqual(ids.flatten().tolist(), [tag_id])
+                expected = np.array(
+                    [[x0, y0], [x1 - 1, y0], [x1 - 1, y1 - 1], [x0, y1 - 1]],
+                    dtype=np.float64,
+                )
+                detected = corners[0].reshape(4, 2)
+                max_err = float(np.max(np.abs(detected - expected)))
+                self.assertLess(max_err, 1.5)
+
+    def test_a4_pages_decode_and_pdf_writes_valid_stream(self):
+        pages = build_a4_pages()
+        self.assertEqual(len(pages), 3)
+        detector = _detector_25h9()
+
+        _, ids1, _ = detector.detectMarkers(pages[0])
+        _, ids2, _ = detector.detectMarkers(pages[1])
+        _, ids3, _ = detector.detectMarkers(pages[2])
+        self.assertEqual(sorted(ids1.flatten().tolist()), [1, 2])
+        self.assertEqual(sorted(ids2.flatten().tolist()), [3, 4])
+        self.assertEqual(sorted(ids3.flatten().tolist()), [0, 0, 20])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_path = Path(tmp) / "tags.pdf"
+            write_grayscale_pdf(pages, pdf_path)
+            raw = pdf_path.read_bytes()
+            self.assertTrue(raw.startswith(b"%PDF-1.4\n"))
+            self.assertTrue(raw.endswith(b"%%EOF\n"))
+            self.assertIn(b"/Count 3", raw)
+
+    def test_flat_tag_corners_order_and_rotation(self):
+        corners_0 = flat_tag_corners((1.0, 2.0, 0.5), 0.08, 0.0)
+        self.assertEqual(
+            corners_0,
+            [
+                [0.96, 2.04, 0.5],
+                [1.04, 2.04, 0.5],
+                [1.04, 1.96, 0.5],
+                [0.96, 1.96, 0.5],
+            ],
+        )
+        corners_90 = flat_tag_corners((1.0, 2.0, 0.5), 0.08, 90.0)
+        self.assertEqual(
+            corners_90,
+            [
+                [0.96, 1.96, 0.5],
+                [0.96, 2.04, 0.5],
+                [1.04, 2.04, 0.5],
+                [1.04, 1.96, 0.5],
+            ],
+        )
+
+    def test_end_to_end_synthetic_cardinal_25h9_observation(self):
+        layout = build_cardinal_layout(
+            east_xyz=(0.60, 0.0, 0.08),
+            west_xyz=(-0.60, 0.0, 0.08),
+            south_xyz=(0.0, -0.60, 0.08),
+            north_xyz=(0.0, 0.60, 0.08),
+            fixed_mm=80.0,
+            boat_mm=60.0,
+            water_z_m=0.0,
+        )
+        camera_matrix = np.array([[900.0, 0.0, 640.0], [0.0, 900.0, 360.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        cal = Calibration.from_dict(
+            {
+                **layout,
+                "frame_size_px": [1280, 720],
+                "camera_matrix": camera_matrix.tolist(),
+                "dist_coeffs": [],
+            }
+        )
+        geometry = BoatVision(cal)
+
+        rvec, tvec = _camera_look_at((0.0, -1.15, 1.35), (0.0, 0.0, 0.0))
+        frame = np.full((720, 1280, 3), 215, dtype=np.uint8)
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_25h9)
+
+        for marker_id, world_corners in cal.world_tags.items():
+            _warp_marker_onto_frame(frame, dictionary, marker_id, world_corners, camera_matrix, rvec, tvec)
+
+        boat_gt = (0.15, -0.10, 35.0)
+        target_gt = (-0.20, 0.25)
+        boat_corners = flat_tag_corners((boat_gt[0], boat_gt[1], 0.0), 0.06, boat_gt[2])
+        target_corners = flat_tag_corners((target_gt[0], target_gt[1], 0.0), 0.06, 0.0)
+        _warp_marker_onto_frame(frame, dictionary, 0, boat_corners, camera_matrix, rvec, tvec)
+        _warp_marker_onto_frame(frame, dictionary, 20, target_corners, camera_matrix, rvec, tvec)
+
+        boat, target = observe(frame, geometry, target_tag=20, tag_height=0.0, battery=None, min_fixed_tags=2)
+        self.assertIsNotNone(boat)
+        self.assertIsNotNone(target)
+        self.assertLess(math.hypot(boat["x_m"] - boat_gt[0], boat["y_m"] - boat_gt[1]), 0.015)
+        yaw_err = ((boat["yaw_deg"] - boat_gt[2] + 180) % 360) - 180
+        self.assertLess(abs(yaw_err), 1.0)
+        self.assertLess(math.hypot(target["x_m"] - target_gt[0], target["y_m"] - target_gt[1]), 0.005)
+
+    def test_checkerboard_a4_detects_all_inner_corners(self):
+        board = render_checkerboard_a4(cols=9, rows=6, square_mm=25.0)
+        found, corners = cv2.findChessboardCornersSB(board, (9, 6), cv2.CALIB_CB_NORMALIZE_IMAGE)
+        self.assertTrue(found)
+        self.assertEqual(corners.reshape(-1, 2).shape, (54, 2))
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_path = Path(tmp) / "checkerboard.pdf"
+            write_grayscale_pdf([board], pdf_path, landscape=True)
+            raw = pdf_path.read_bytes()
+            self.assertTrue(raw.startswith(b"%PDF-1.4\n"))
+            self.assertTrue(raw.endswith(b"%%EOF\n"))
+            self.assertIn(b"841.8898 595.2756", raw)
+
+    def test_laptop_demo_helpers_without_gui(self):
+        parser = build_parser()
+        cap_args = parser.parse_args(["capture", "--camera", "0", "--cols", "9", "--rows", "6"])
+        self.assertEqual(cap_args.command, "capture")
+        self.assertEqual(cap_args.cols, 9)
+        prev_args = parser.parse_args(["preview", "--camera", "0", "--model", "vision/models/yolo11n.pt"])
+        self.assertEqual(prev_args.command, "preview")
+
+        detector = build_detector("DICT_APRILTAG_25h9")
+        card, _ = render_tag_card(0, 60.0, "BOAT PRIMARY", is_boat=True)
+        bgr = cv2.cvtColor(card, cv2.COLOR_GRAY2BGR)
+        corners, ids, _ = detector.detectMarkers(card)
+        detected = annotate_tags(bgr, corners, ids)
+        self.assertEqual(detected, [0])
+
+    def test_periodic_cardinal_calibration_retains_pose_on_anchor_occlusion(self):
+        from vision.boat_vision import default_cardinal_calibration, BoatVision
+
+        cal = default_cardinal_calibration(frame_size_px=(640, 480))
+        vision = BoatVision(cal, recalibrate_interval_s=2.0)
+
+        # Simulate overhead camera looking down at water/floor from z = 1.6m
+        rvec, _ = cv2.Rodrigues(np.diag([1.0, -1.0, -1.0]))
+        tvec = np.array([0.0, 0.0, 1.6], dtype=np.float64)
+
+        def proj(pts):
+            out, _ = cv2.projectPoints(np.asarray(pts, dtype=np.float64), rvec, tvec, cal.camera_matrix, cal.dist_coeffs)
+            return out.reshape(4, 2)
+
+        boat_half = cal.boat_tag_size_m / 2
+        boat_world = np.array([
+            [0.10 - boat_half, -0.05 + boat_half, 0.0],
+            [0.10 + boat_half, -0.05 + boat_half, 0.0],
+            [0.10 + boat_half, -0.05 - boat_half, 0.0],
+            [0.10 - boat_half, -0.05 - boat_half, 0.0],
+        ])
+        all_anchors = {tid: proj(corners) for tid, corners in cal.world_tags.items()}
+        frame1 = {**all_anchors, 0: proj(boat_world)}
+        est1 = vision.estimate_frame(frame1, now_s=10.0)
+        self.assertTrue(est1["calibration"]["calibrated"])
+        self.assertEqual(est1["calibration"]["count"], 1)
+        self.assertEqual(est1["calibration"]["anchor_tags"], [1, 2, 3, 4])
+        self.assertAlmostEqual(est1["boat"]["x_m"], 0.10, delta=0.015)
+
+        # Anchors obscured between periodic ticks -> cached camera extrinsics still locate boat!
+        frame2 = {0: proj(boat_world)}
+        est2 = vision.estimate_frame(frame2, now_s=10.5)
+        self.assertTrue(est2["calibration"]["calibrated"])
+        self.assertEqual(est2["calibration"]["count"], 1)
+        self.assertAlmostEqual(est2["boat"]["x_m"], 0.10, delta=0.015)
+
+        # Within interval (11.0s < 12.0s) -> does not recalibrate yet
+        vision.estimate_frame(frame1, now_s=11.0)
+        self.assertEqual(vision.calibration_count, 1)
+
+        # After interval (12.1s >= 12.0s) -> periodically recalibrates from bottom anchors
+        est3 = vision.estimate_frame(frame1, now_s=12.1)
+        self.assertEqual(est3["calibration"]["count"], 2)
+        self.assertEqual(est3["calibration"]["placement_status"], "ok")
+        self.assertIsNotNone(est3["calibration"]["camera_pose"])
+        self.assertAlmostEqual(est3["calibration"]["camera_pose"]["z_m"], 1.6, delta=0.05)
+
+    def test_dynamic_camera_pose_and_placement_status(self):
+        from vision.boat_vision import default_cardinal_calibration, BoatVision
+
+        cal = default_cardinal_calibration(frame_size_px=(640, 480))
+        self.assertAlmostEqual(cal.boat_tag_size_m, 0.08)
+        tag1_centroid = cal.world_tags[1].mean(axis=0)
+        self.assertAlmostEqual(float(tag1_centroid[0]), 0.5203, delta=1e-4)
+        self.assertAlmostEqual(float(tag1_centroid[1]), 0.0, delta=1e-4)
+        self.assertAlmostEqual(float(tag1_centroid[2]), -0.21, delta=1e-4)
+        vision = BoatVision(cal, recalibrate_interval_s=0.25)
+
+        # Uncalibrated with zero tags -> placement_status='error'
+        est_empty = vision.estimate_frame({}, now_s=1.0)
+        self.assertEqual(est_empty["calibration"]["placement_status"], "error")
+        self.assertEqual(est_empty["calibration"]["missing_anchor_tags"], [1, 2, 3, 4])
+        self.assertIsNone(est_empty["calibration"]["camera_pose"])
+
+        # Oblique camera located at (-0.6, -0.6, 1.3) looking at (0, 0, -0.1)
+        cam_pos = np.array([-0.6, -0.6, 1.3], dtype=np.float64)
+        fwd = np.array([0.0, 0.0, -0.1]) - cam_pos
+        fwd /= np.linalg.norm(fwd)
+        right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
+        right /= np.linalg.norm(right)
+        down = np.cross(fwd, right)
+        R_world_from_cam = np.column_stack([right, down, fwd])
+        R = R_world_from_cam.T
+        tvec = -R @ cam_pos
+        rvec, _ = cv2.Rodrigues(R)
+
+        def proj(pts):
+            out, _ = cv2.projectPoints(np.asarray(pts, dtype=np.float64), rvec, tvec, cal.camera_matrix, cal.dist_coeffs)
+            return out.reshape(4, 2)
+
+        all_anchors = {tid: proj(corners) for tid, corners in cal.world_tags.items()}
+        est_full = vision.estimate_frame(all_anchors, now_s=2.0)
+        self.assertEqual(est_full["calibration"]["placement_status"], "ok")
+        cp = est_full["calibration"]["camera_pose"]
+        self.assertAlmostEqual(cp["x_m"], -0.6, delta=0.05)
+        self.assertAlmostEqual(cp["y_m"], -0.6, delta=0.05)
+        self.assertAlmostEqual(cp["z_m"], 1.3, delta=0.05)
+        self.assertAlmostEqual(cp["pan_deg"], 45.0, delta=3.0)
+        self.assertLess(cp["tilt_deg"], -30.0)
+
+        # Only 2 tags visible -> placement_status='partial' and lists missing tags
+        est_partial = vision.estimate_frame({1: all_anchors[1], 3: all_anchors[3]}, now_s=2.1)
+        self.assertEqual(est_partial["calibration"]["placement_status"], "partial")
+        self.assertEqual(est_partial["calibration"]["missing_anchor_tags"], [2, 4])
+
+    def test_orientation_invariant_floor_tags_calibrate_multi_tag_pose(self):
+        from vision.boat_vision import BoatVision, _rot_corners_z, default_cardinal_calibration
+
+        cal = default_cardinal_calibration(frame_size_px=(640, 480))
+        vision = BoatVision(cal, recalibrate_interval_s=0.25)
+
+        cam_pos = np.array([0.65, -0.20, 0.55], dtype=np.float64)
+        fwd = np.array([0.0, 0.0, -0.20]) - cam_pos
+        fwd /= np.linalg.norm(fwd)
+        right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
+        right /= np.linalg.norm(right)
+        down = np.cross(fwd, right)
+        r_world_from_cam = np.column_stack([right, down, fwd])
+        r = r_world_from_cam.T
+        tvec = -r @ cam_pos
+        rvec, _ = cv2.Rodrigues(r)
+
+        def proj(pts):
+            out, _ = cv2.projectPoints(np.asarray(pts, dtype=np.float64), rvec, tvec, cal.camera_matrix, cal.dist_coeffs)
+            return out.reshape(4, 2)
+
+        pts1_rot = _rot_corners_z(cal.world_tags[1], math.radians(80.0))
+        pts2_rot = _rot_corners_z(cal.world_tags[2], math.radians(-12.0))
+        est = vision.estimate_frame({1: proj(pts1_rot), 2: proj(pts2_rot)}, now_s=1.0)
+
+        cal_out = est["calibration"]
+        self.assertTrue(cal_out["calibrated"])
+        self.assertEqual(cal_out["anchor_tags"], [1, 2])
+        self.assertEqual(cal_out["placement_status"], "partial")
+        self.assertEqual(cal_out["missing_anchor_tags"], [3, 4])
+        cp = cal_out["camera_pose"]
+        self.assertIsNotNone(cp)
+        self.assertAlmostEqual(cp["x_m"], 0.65, delta=0.05)
+        self.assertAlmostEqual(cp["y_m"], -0.20, delta=0.05)
+        self.assertAlmostEqual(cp["z_m"], 0.55, delta=0.05)
+        expected_pan = math.degrees(math.atan2(fwd[1], fwd[0]))
+        expected_tilt = math.degrees(math.asin(fwd[2]))
+        pan_diff = ((cp["pan_deg"] - expected_pan + 180.0) % 360.0) - 180.0
+        self.assertLess(abs(pan_diff), 3.0)
+        self.assertAlmostEqual(cp["tilt_deg"], expected_tilt, delta=3.0)
+
+    def test_pantilt_tracking_step_deadband_polarity_and_limits(self):
+        from camera_stream import (
+            DEFAULT_PAN_SIGN,
+            DEFAULT_SWAP_AXES,
+            DEFAULT_TILT_SIGN,
+            compute_pantilt_step,
+        )
+
+        limits = {"pan_min_deg": 45.0, "pan_max_deg": 135.0, "tilt_min_deg": 0.0, "tilt_max_deg": 180.0}
+
+        # Inside deadband around center -> stays stationary
+        pan, tilt, err_px, _ = compute_pantilt_step(
+            target_px=(325.0, 244.0),
+            frame_size=(640, 480),
+            current_pan_deg=90.0,
+            current_tilt_deg=90.0,
+            limits=limits,
+        )
+        self.assertEqual(pan, 90.0)
+        self.assertEqual(tilt, 90.0)
+        self.assertEqual(err_px, (5.0, 4.0))
+
+        # Target to right (+x) and lower (+y) with swap_axes=False
+        pan, tilt, _, _ = compute_pantilt_step(
+            target_px=(480.0, 360.0),
+            frame_size=(640, 480),
+            current_pan_deg=90.0,
+            current_tilt_deg=90.0,
+            limits=limits,
+            swap_axes=False,
+        )
+        self.assertEqual(pan > 90.0, DEFAULT_PAN_SIGN > 0)
+        self.assertEqual(tilt > 90.0, DEFAULT_TILT_SIGN > 0)
+        self.assertLessEqual(abs(pan - 90.0), 0.5)
+        self.assertLessEqual(abs(tilt - 90.0), 0.5)
+
+        # Invert flags flip signs
+        pan_inv, tilt_inv, _, _ = compute_pantilt_step(
+            target_px=(480.0, 360.0),
+            frame_size=(640, 480),
+            current_pan_deg=90.0,
+            current_tilt_deg=90.0,
+            limits=limits,
+            invert_pan=True,
+            invert_tilt=True,
+            swap_axes=False,
+        )
+        self.assertEqual(pan_inv < 90.0, DEFAULT_PAN_SIGN > 0)
+        self.assertEqual(tilt_inv < 90.0, DEFAULT_TILT_SIGN > 0)
+
+        # Swapped 90-deg mode routes image Y error to Pan and X error to Tilt
+        pan_swap, tilt_swap, _, _ = compute_pantilt_step(
+            target_px=(480.0, 240.0),
+            frame_size=(640, 480),
+            current_pan_deg=90.0,
+            current_tilt_deg=90.0,
+            limits=limits,
+            swap_axes=True,
+        )
+        self.assertEqual(pan_swap, 90.0)
+        self.assertNotEqual(tilt_swap, 90.0)
+
+        # Extreme offset near upper/lower servo bounds clamps strictly inside limits
+        pan_edge = 134.8 if DEFAULT_PAN_SIGN > 0 else 45.2
+        tilt_edge = 179.8 if DEFAULT_TILT_SIGN > 0 else 0.2
+        pan_clamped, tilt_clamped, _, _ = compute_pantilt_step(
+            target_px=(640.0, 480.0),
+            frame_size=(640, 480),
+            current_pan_deg=pan_edge,
+            current_tilt_deg=tilt_edge,
+            limits=limits,
+            swap_axes=False,
+        )
+        self.assertEqual(pan_clamped, 135.0 if DEFAULT_PAN_SIGN > 0 else 45.0)
+        self.assertEqual(tilt_clamped, 180.0 if DEFAULT_TILT_SIGN > 0 else 0.0)
+
+    def test_pantilt_tracker_chases_id0_over_bridge(self):
+        import json
+        import threading
+        import time
+        from urllib.request import ProxyHandler, build_opener
+
+        from camera_stream import (
+            DEFAULT_PAN_SIGN,
+            DEFAULT_TILT_SIGN,
+            _PanTiltTracker,
+        )
+        from server.bridge import Application, make_server
+
+        app = Application({"PANTILT_MODE": "mock"})
+        httpd = make_server(app, port=0)
+        port = httpd.server_address[1]
+        server_thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        server_thread.start()
+        tracker = _PanTiltTracker(api_url=f"http://127.0.0.1:{port}/api/vision", target_id=0, enabled=True)
+        opener = build_opener(ProxyHandler({}))
+        try:
+            deadline = time.monotonic() + 3.0
+            snap = tracker.snapshot()
+            while time.monotonic() < deadline:
+                tracker.update_observation(time.monotonic(), (520.0, 380.0), (640, 480))
+                time.sleep(0.14)
+                snap = tracker.snapshot()
+                if snap["commands_sent"] >= 1 and snap["locked"]:
+                    break
+
+            self.assertTrue(snap["connected"])
+            self.assertTrue(snap["locked"])
+            self.assertGreaterEqual(snap["commands_sent"], 1)
+            self.assertEqual(snap["pan_deg"] > 90.0, DEFAULT_PAN_SIGN > 0)
+            self.assertEqual(snap["tilt_deg"] > 90.0, DEFAULT_TILT_SIGN > 0)
+
+            with opener.open(f"http://127.0.0.1:{port}/api/pantilt/status", timeout=1.0) as resp:
+                bridge_pt = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(bridge_pt["connected"])
+            self.assertAlmostEqual(bridge_pt["pan_deg"], snap["pan_deg"], places=1)
+            self.assertAlmostEqual(bridge_pt["tilt_deg"], snap["tilt_deg"], places=1)
+
+            # Disabling releases PWM session cleanly
+            tracker.configure(enabled=False)
+            release_deadline = time.monotonic() + 1.5
+            while time.monotonic() < release_deadline:
+                if not tracker.snapshot()["connected"]:
+                    break
+                time.sleep(0.05)
+            self.assertFalse(tracker.snapshot()["connected"])
+        finally:
+            tracker.stop()
+            httpd.shutdown()
+            httpd.server_close()
+            app.close()
+
+    def test_smooth_gimbal_ease_in_accel_limit_and_deceleration(self):
+        from camera_stream import SPEED_PRESETS, compute_smooth_gimbal_step
+
+        limits = {"pan_min_deg": 45.0, "pan_max_deg": 135.0, "tilt_min_deg": 0.0, "tilt_max_deg": 180.0}
+
+        # Inside 2 deg deadband around center (~8 px -> ~1 deg) -> no acceleration or motion
+        p, t, vp, vt, err_px, _ = compute_smooth_gimbal_step(
+            target_px=(328.0, 246.0),
+            frame_size=(640, 480),
+            current_pan_deg=90.0,
+            current_tilt_deg=90.0,
+            vel_pan_dps=0.0,
+            vel_tilt_dps=0.0,
+            dt_s=0.05,
+            limits=limits,
+        )
+        self.assertEqual((p, t, vp, vt), (90.0, 90.0, 0.0, 0.0))
+        self.assertEqual(err_px, (8.0, 6.0))
+
+        # Acceleration on first 50 ms step is bounded strictly by max_accel * dt (zero snap!)
+        p1, t1, vp1, vt1, _, _ = compute_smooth_gimbal_step(
+            target_px=(560.0, 400.0),
+            frame_size=(640, 480),
+            current_pan_deg=90.0,
+            current_tilt_deg=90.0,
+            vel_pan_dps=0.0,
+            vel_tilt_dps=0.0,
+            dt_s=0.05,
+            limits=limits,
+            speed="normal",
+        )
+        max_dv = SPEED_PRESETS["normal"]["max_accel"] * 0.05
+        self.assertGreater(vp1, 0.0)
+        self.assertLessEqual(vp1, max_dv + 1e-6)
+        self.assertGreater(p1, 90.0)
+        self.assertLess(p1 - 90.0, 0.25)
+
+        # After 10 smooth ticks, fast preset cruises faster than slow preset
+        def cruise_speed(mode: str) -> float:
+            pan_c, tilt_c, vp_c, vt_c = 90.0, 90.0, 0.0, 0.0
+            for _ in range(10):
+                pan_c, tilt_c, vp_c, vt_c, _, _ = compute_smooth_gimbal_step(
+                    target_px=(580.0, 240.0),
+                    frame_size=(640, 480),
+                    current_pan_deg=pan_c,
+                    current_tilt_deg=tilt_c,
+                    vel_pan_dps=vp_c,
+                    vel_tilt_dps=vt_c,
+                    dt_s=0.05,
+                    limits=limits,
+                    speed=mode,
+                )
+            return abs(vp_c)
+
+        self.assertGreater(cruise_speed("fast"), cruise_speed("slow") * 1.8)
+
+        # Losing target (target_px=None) smoothly decelerates velocity toward zero rather than stopping abruptly
+        _, _, vp_dec, vt_dec, _, _ = compute_smooth_gimbal_step(
+            target_px=None,
+            frame_size=(640, 480),
+            current_pan_deg=95.0,
+            current_tilt_deg=95.0,
+            vel_pan_dps=20.0,
+            vel_tilt_dps=-15.0,
+            dt_s=0.05,
+            limits=limits,
+            speed="normal",
+        )
+        self.assertGreater(vp_dec, 10.0)
+        self.assertLess(vp_dec, 20.0)
+        self.assertGreater(vt_dec, -15.0)
+        self.assertLess(vt_dec, 0.0)
+
+        # Clamping at servo limit zeroes velocity (no integrator windup)
+        p_lim, _, vp_lim, _, _, _ = compute_smooth_gimbal_step(
+            target_px=(640.0, 240.0),
+            frame_size=(640, 480),
+            current_pan_deg=134.9,
+            current_tilt_deg=90.0,
+            vel_pan_dps=25.0,
+            vel_tilt_dps=0.0,
+            dt_s=0.05,
+            limits=limits,
+        )
+        self.assertEqual(p_lim, 135.0)
+        self.assertEqual(vp_lim, 0.0)
+
+    def test_calibration_lock_freezes_camera_pose_while_tracking_boat_and_target(self):
+        from vision.boat_vision import BoatVision, default_cardinal_calibration
+
+        cal = default_cardinal_calibration(frame_size_px=(640, 480))
+        vision = BoatVision(cal, recalibrate_interval_s=0.25)
+
+        def make_cam(pos_xyz):
+            cam_pos = np.asarray(pos_xyz, dtype=np.float64)
+            fwd = np.array([0.0, 0.0, -0.21]) - cam_pos
+            fwd /= np.linalg.norm(fwd)
+            right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
+            right /= np.linalg.norm(right)
+            down = np.cross(fwd, right)
+            r = np.column_stack([right, down, fwd]).T
+            tvec = -r @ cam_pos
+            rvec, _ = cv2.Rodrigues(r)
+            return rvec, tvec
+
+        def proj(pts, rvec, tvec):
+            out, _ = cv2.projectPoints(np.asarray(pts, dtype=np.float64), rvec, tvec, cal.camera_matrix, cal.dist_coeffs)
+            return out.reshape(4, 2)
+
+        rv_a, tv_a = make_cam([0.45, -0.15, 0.68])
+        anchors_a = {tid: proj(corners, rv_a, tv_a) for tid, corners in cal.world_tags.items()}
+        est_a = vision.estimate_frame(anchors_a, now_s=1.0)
+        pose_a = dict(est_a["calibration"]["camera_pose"])
+        count_a = est_a["calibration"]["count"]
+
+        vision.set_calibration_locked(True)
+
+        # Move camera B anchors + move boat & target under pose A -> camera pose must remain frozen at A!
+        rv_b, tv_b = make_cam([-0.40, 0.20, 0.72])
+        anchors_b = {1: proj(cal.world_tags[1], rv_b, tv_b)}  # single corrupted tag on floor
+        half = cal.boat_tag_size_m / 2
+        boat_world = np.array([
+            [0.12 - half, 0.08 + half, 0.0],
+            [0.12 + half, 0.08 + half, 0.0],
+            [0.12 + half, 0.08 - half, 0.0],
+            [0.12 - half, 0.08 - half, 0.0],
+        ])
+        target_px_arr, _ = cv2.projectPoints(
+            np.array([[-0.18, 0.22, 0.0]], dtype=np.float64),
+            rv_a,
+            tv_a,
+            cal.camera_matrix,
+            cal.dist_coeffs,
+        )
+        tpx = tuple(float(v) for v in target_px_arr.reshape(2))
+        est_locked = vision.estimate_frame({**anchors_b, 0: proj(boat_world, rv_a, tv_a)}, tpx, now_s=2.0)
+
+        self.assertTrue(est_locked["calibration"]["locked"])
+        self.assertEqual(est_locked["calibration"]["placement_status"], "ok")
+        self.assertEqual(est_locked["calibration"]["count"], count_a)
+        self.assertEqual(est_locked["calibration"]["camera_pose"], pose_a)
+        self.assertIsNotNone(est_locked["boat"])
+        self.assertAlmostEqual(est_locked["boat"]["x_m"], 0.12, delta=0.02)
+        self.assertAlmostEqual(est_locked["boat"]["y_m"], 0.08, delta=0.02)
+        self.assertIsNotNone(est_locked["target"])
+        self.assertAlmostEqual(est_locked["target"]["x_m"], -0.18, delta=0.02)
+        self.assertAlmostEqual(est_locked["target"]["y_m"], 0.22, delta=0.02)
+
+        # Pan-Tilt servo motion while locked keeps mount (x, y, z) fixed and rotates pan/tilt cleanly
+        vision.set_calibration_locked(True, servo_pan_deg=90.0, servo_tilt_deg=90.0)
+        vision.update_locked_servo_angles(100.0, 95.0)
+        est_panned = vision.estimate_frame({}, now_s=2.2)
+        panned_pose = est_panned["calibration"]["camera_pose"]
+        self.assertAlmostEqual(panned_pose["x_m"], pose_a["x_m"], places=5)
+        self.assertAlmostEqual(panned_pose["y_m"], pose_a["y_m"], places=5)
+        self.assertAlmostEqual(panned_pose["z_m"], pose_a["z_m"], places=5)
+        self.assertGreater(abs(panned_pose["pan_deg"] - pose_a["pan_deg"]), 5.0)
+        self.assertGreater(abs(panned_pose["tilt_deg"] - pose_a["tilt_deg"]), 2.0)
+
+        # Explicit force_recalibrate=True updates even while locked
+        anchors_b_full = {tid: proj(corners, rv_b, tv_b) for tid, corners in cal.world_tags.items()}
+        est_forced = vision.estimate_frame(anchors_b_full, now_s=2.5, force_recalibrate=True)
+        self.assertTrue(est_forced["calibration"]["locked"])
+        self.assertEqual(est_forced["calibration"]["count"], count_a + 1)
+        self.assertAlmostEqual(est_forced["calibration"]["camera_pose"]["x_m"], -0.40, delta=0.05)
+
+    def test_pink_rule_detector_and_target_pixel_ignores_tag_interior(self):
+        from vision.camera_stream import _extract_target_pixel, available_models
+        from vision.detect_pink import PinkDetector
+
+        models = available_models()
+        self.assertTrue(any(m["key"] == "pink-rule" for m in models))
+
+        # Synthetic water frame (dark blue-teal) + white glare + bright pink victim blob
+        frame = np.full((480, 640, 3), (75, 55, 25), dtype=np.uint8)
+        cv2.circle(frame, (120, 120), 25, (245, 245, 245), -1)  # pure white glare
+        cv2.ellipse(frame, (360, 260), (26, 22), 0, 0, 360, (175, 65, 235), -1)  # pink victim (BGR)
+
+        detector = PinkDetector()
+        box = detector.detect(frame)
+        self.assertIsNotNone(box)
+        x1, y1, x2, y2 = box
+        self.assertGreater(x2, 330)
+        self.assertLess(x1, 390)
+
+        px = _extract_target_pixel(None, {}, rule_box=box)
+        self.assertIsNotNone(px)
+        self.assertAlmostEqual(px[0], (x1 + x2) / 2.0, places=3)
+        self.assertAlmostEqual(px[1], float(y2), places=3)
+
+        # If box center falls inside a detected AprilTag polygon, ignore it
+        covering_tag = {
+            1: np.array([[x1 - 20, y1 - 20], [x2 + 20, y1 - 20], [x2 + 20, y2 + 20], [x1 - 20, y2 + 20]], dtype=np.float32)
+        }
+        self.assertIsNone(_extract_target_pixel(None, covering_tag, rule_box=box))
+
+    def test_vision_session_recorder_writes_raw_pngs_and_frame_json(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from vision.detect_pink import PinkDetector
+        from vision.session_recorder import VisionSessionRecorder
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            recorder = VisionSessionRecorder(
+                root,
+                width=640,
+                height=480,
+                detector="pink-rule",
+                camera=3,
+                write_labels=True,
+                session_name="unit_pink_session",
+            )
+            detector = PinkDetector()
+            raw_frames: list[np.ndarray] = []
+
+            for idx in range(5):
+                frame = np.full((480, 640, 3), (70, 52, 24), dtype=np.uint8)
+                # Put distinct pixel marker per frame so bit-exact raw verification catches any mixup
+                frame[0, idx] = (10 + idx, 20 + idx, 30 + idx)
+                if idx in (0, 1, 2, 4):
+                    cv2.ellipse(frame, (260 + idx * 15, 250), (24, 20), 0, 0, 360, (175, 65, 235), -1)
+                raw_frames.append(frame.copy())
+                box = detector.detect(frame)
+                ignored = idx == 4
+                recorder.record_frame(
+                    frame,
+                    detector="pink-rule",
+                    bbox_xyxy=box,
+                    water_contact_px=((box[0] + box[2]) / 2.0, float(box[3])) if (box and not ignored) else None,
+                    ignored_inside_tag=ignored,
+                    tags=[1, 2] if idx == 4 else [1],
+                    t_mono_s=idx * 0.04,
+                )
+
+            summary = recorder.stop()
+            sdir = Path(summary["session_dir"])
+            self.assertEqual(summary["frames_saved"], 5)
+            self.assertEqual(summary["frames_detected"], 3)
+            self.assertEqual(summary["dropped"], 0)
+            self.assertTrue((sdir / "data.yaml").is_file())
+
+            for idx, expected in enumerate(raw_frames):
+                img_path = sdir / "images" / f"{idx}.png"
+                self.assertTrue(img_path.is_file())
+                loaded = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+                self.assertTrue(np.array_equal(loaded, expected), f"raw PNG {idx}.png must match source frame bit-for-bit")
+                lbl_text = (sdir / "labels" / f"{idx}.txt").read_text(encoding="utf-8")
+                if idx in (0, 1, 2):
+                    self.assertTrue(lbl_text.startswith("0 "))
+                else:
+                    self.assertEqual(lbl_text, "")
+
+            payload = json.loads((sdir / "detections.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(payload["frames"]), 5)
+            for idx, rec in enumerate(payload["frames"]):
+                self.assertEqual(rec["frame_idx"], idx)
+                self.assertEqual(rec["image"], f"images/{idx}.png")
+            self.assertTrue(payload["frames"][0]["detected"])
+            self.assertIsNotNone(payload["frames"][0]["bbox_xyxy"])
+            self.assertIsNotNone(payload["frames"][0]["bbox_yolo_norm"])
+            self.assertFalse(payload["frames"][3]["detected"])
+            self.assertIsNone(payload["frames"][3]["bbox_xyxy"])
+            self.assertTrue(payload["frames"][4]["ignored_inside_tag"])
+
+    def test_export_pink_session_from_synthetic_video(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from vision.export_pink_session import export_video_to_session
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            vid_path = root / "sample.mp4"
+            out_dir = root / "exported_session"
+            writer = cv2.VideoWriter(str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (640, 480))
+            self.assertTrue(writer.isOpened())
+            try:
+                for i in range(6):
+                    frame = np.full((480, 640, 3), (75, 55, 25), dtype=np.uint8)
+                    if i < 4:
+                        cv2.ellipse(frame, (300 + i * 10, 260), (26, 22), 0, 0, 360, (175, 65, 235), -1)
+                    writer.write(frame)
+            finally:
+                writer.release()
+
+            summary = export_video_to_session(vid_path, out_dir, preview=True, write_labels=True)
+            self.assertEqual(summary["frames_saved"], 6)
+            self.assertGreaterEqual(summary["frames_detected"], 4)
+            self.assertTrue((out_dir / "preview.mp4").is_file())
+            self.assertTrue((out_dir / "images" / "0.png").is_file())
+            self.assertTrue((out_dir / "images" / "5.png").is_file())
+            data = json.loads((out_dir / "detections.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(data["frames"]), 6)
+
+    def test_rescue_yolo_catalog_and_optional_ncnn_inference(self):
+        from pathlib import Path
+        from vision.camera_stream import available_models
+        from vision.detect_yolo import YoloDetector, ncnn as ncnn_mod
+
+        models = available_models()
+        self.assertTrue(any(m["key"] == "rescue-yolo" for m in models))
+        if ncnn_mod is None:
+            return
+
+        det = YoloDetector()
+        blank = np.full((480, 640, 3), 25, dtype=np.uint8)
+        self.assertIsNone(det.predict(blank))
+
+        sample_img = Path(__file__).resolve().parent.parent / "logs" / "vision_sessions" / "session_20261208_010500_67719d" / "images" / "0.png"
+        if sample_img.is_file():
+            frame = cv2.imread(str(sample_img), cv2.IMREAD_COLOR)
+            self.assertIsNotNone(frame)
+            pred = det.predict(frame)
+            if pred is not None:
+                x1, y1, x2, y2 = pred.box
+                h, w = frame.shape[:2]
+                self.assertTrue(0 <= x1 < x2 <= w)
+                self.assertTrue(0 <= y1 < y2 <= h)
+                self.assertGreater(pred.confidence, 0.0)
+                self.assertLessEqual(pred.confidence, 1.0)
+
+    def test_rotate_frame_unrotate_point_and_portrait_calibration(self):
+        from vision.boat_vision import BoatVision, default_cardinal_calibration, scale_calibration
+        from vision.camera_stream import _extract_target_pixel, _rotate_frame, _unrotate_point
+
+        raw = np.zeros((480, 640, 3), dtype=np.uint8)
+        raw[120, 410] = (11, 222, 33)
+        rot90 = _rotate_frame(raw, 90)
+        self.assertEqual(rot90.shape, (640, 480, 3))
+        ys, xs = np.where((rot90[:, :, 0] == 11) & (rot90[:, :, 1] == 222) & (rot90[:, :, 2] == 33))
+        self.assertEqual(len(xs), 1)
+        ux, uy = _unrotate_point((float(xs[0]), float(ys[0])), (640, 480), 90)
+        self.assertEqual((ux, uy), (410.0, 120.0))
+
+        for deg in (0, 90, 180, 270):
+            marker = np.zeros((480, 640, 3), dtype=np.uint8)
+            marker[180, 275] = (5, 250, 9)
+            r = _rotate_frame(marker, deg)
+            ry, rx = np.where(r[:, :, 1] == 250)
+            self.assertEqual(_unrotate_point((float(rx[0]), float(ry[0])), (640, 480), deg), (275.0, 180.0))
+
+        base_cal = default_cardinal_calibration(frame_size_px=(640, 480))
+        portrait_cal = scale_calibration(base_cal, (480, 640))
+        self.assertEqual(portrait_cal.frame_size_px, (480, 640))
+        self.assertAlmostEqual(float(portrait_cal.camera_matrix[0, 0]), float(portrait_cal.camera_matrix[1, 1]), places=5)
+        self.assertAlmostEqual(float(portrait_cal.camera_matrix[0, 2]), 240.0, places=5)
+        self.assertAlmostEqual(float(portrait_cal.camera_matrix[1, 2]), 320.0, places=5)
+
+        px = _extract_target_pixel(None, {}, rule_box=(100, 580, 140, 640), frame_size=(480, 640))
+        self.assertEqual(px, (120.0, 639.0))
+        vision = BoatVision(portrait_cal)
+        self.assertEqual(vision.calibration.frame_size_px, (480, 640))
+
+    def test_safe_read_frame_catches_opencv_empty_mjpg_error(self):
+        from vision.camera_stream import _safe_read_frame
+
+        class BadCap:
+            def read(self):
+                raise cv2.error("OpenCV: (-215:Assertion failed) !buf.empty() in function 'imdecode_'")
+
+        ok, frame, err = _safe_read_frame(BadCap())
+        self.assertFalse(ok)
+        self.assertIsNone(frame)
+        self.assertIsNotNone(err)
+        self.assertIn("MJPG", err)
+
+        valid = np.zeros((10, 10, 3), dtype=np.uint8)
+
+        class GoodCap:
+            def read(self):
+                return True, valid
+
+        ok2, frame2, err2 = _safe_read_frame(GoodCap())
+        self.assertTrue(ok2)
+        self.assertIs(frame2, valid)
+        self.assertIsNone(err2)
+
+
+if __name__ == "__main__":
+    unittest.main()
