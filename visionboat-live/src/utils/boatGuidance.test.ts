@@ -224,3 +224,48 @@ test('failsafe rejects imu_fallback or excessive pos_sigma_m instead of driving 
   assert.equal(highSigma.phase, 'LOST_HOLD');
   assert.equal(highSigma.throttlePct, 0);
 });
+
+test('arriveHoldMs confirms zero-speed rest before disengaging when explicit velocity is present', () => {
+  const calmBoat = {
+    x_m: 0.05,
+    y_m: 0.0,
+    yaw_deg: 0,
+    vx_mps: 0.01,
+    vy_mps: 0,
+    pose_source: 'camera' as const,
+    vision_age_ms: 15,
+    pos_sigma_m: 0.015,
+  };
+  const target = { x_m: 0.25, y_m: 0.0 };
+  const cfg = { stopDistM: 0.24, arriveHoldMs: 350, arriveMaxSpeedMps: 0.05 };
+
+  const t0 = computeMarineGuidance({ boat: calmBoat, target, nowMs: 1000 }, INITIAL_GUIDANCE_STATE, cfg);
+  assert.equal(t0.phase, 'DECEL_COAST');
+  assert.equal(t0.shouldDisengage, false);
+  assert.equal(t0.throttlePct, 0);
+
+  const t1 = computeMarineGuidance({ boat: calmBoat, target, nowMs: 1200 }, t0.nextState, cfg);
+  assert.equal(t1.phase, 'DECEL_COAST');
+  assert.equal(t1.shouldDisengage, false);
+
+  // Brief speed spike above arriveMaxSpeedMps resets the calm hold timer
+  const spike = computeMarineGuidance(
+    { boat: { ...calmBoat, vx_mps: 0.08 }, target, nowMs: 1250 },
+    t1.nextState,
+    cfg,
+  );
+  assert.equal(spike.shouldDisengage, false);
+
+  const t2 = computeMarineGuidance({ boat: calmBoat, target, nowMs: 1300 }, spike.nextState, cfg);
+  assert.equal(t2.phase, 'DECEL_COAST');
+  assert.equal(t2.shouldDisengage, false);
+
+  const t3 = computeMarineGuidance({ boat: calmBoat, target, nowMs: 1500 }, t2.nextState, cfg);
+  assert.equal(t3.phase, 'DECEL_COAST');
+  assert.equal(t3.shouldDisengage, false);
+
+  const arrived = computeMarineGuidance({ boat: calmBoat, target, nowMs: 1660 }, t3.nextState, cfg);
+  assert.equal(arrived.phase, 'ARRIVED');
+  assert.equal(arrived.shouldDisengage, true);
+  assert.equal(arrived.throttlePct, 0);
+});

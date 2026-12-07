@@ -37,6 +37,7 @@ export interface GuidanceConfig {
   reverseDecelMps2: number;
   directionChangeDelayMs: number;
   arriveMaxSpeedMps: number;
+  arriveHoldMs: number;
   maxVisionAgeMs: number;
   maxPosSigmaM: number;
 }
@@ -70,6 +71,7 @@ export const DEFAULT_GUIDANCE_CONFIG: GuidanceConfig = {
   reverseDecelMps2: 0.65,
   directionChangeDelayMs: 500,
   arriveMaxSpeedMps: 0.05,
+  arriveHoldMs: 0,
   maxVisionAgeMs: 800,
   maxPosSigmaM: 0.08,
 };
@@ -107,6 +109,7 @@ export interface GuidanceState {
   neutralSinceMs?: number | null;
   lastThrottleDir?: number;
   brakeUntilMs?: number | null;
+  arrivedSinceMs?: number | null;
 }
 
 export const INITIAL_GUIDANCE_STATE: GuidanceState = {
@@ -123,6 +126,7 @@ export const INITIAL_GUIDANCE_STATE: GuidanceState = {
   neutralSinceMs: null,
   lastThrottleDir: 0,
   brakeUntilMs: null,
+  arrivedSinceMs: null,
 };
 
 export interface GuidanceOutput {
@@ -302,6 +306,42 @@ export function computeMarineGuidance(
   if (dist <= cfg.stopDistM) {
     if (!hasExplicitVel || vClose <= cfg.arriveMaxSpeedMps) {
       const nt = advanceNeutralTracking(prevState, 0, nowMs);
+      if (hasExplicitVel && cfg.arriveHoldMs > 0) {
+        const since = prevState.arrivedSinceMs ?? nowMs;
+        const heldMs = Math.max(0, nowMs - since);
+        if (heldMs < cfg.arriveHoldMs) {
+          return {
+            throttlePct: 0,
+            rudderDeg: 0,
+            phase: 'DECEL_COAST',
+            distanceM: dist,
+            remainingDistM: Math.max(0, dRem),
+            closingSpeedMps: Number(vClose.toFixed(3)),
+            coastDistM: Number(dCoast.toFixed(3)),
+            headingErrDeg: 0,
+            desiredYawDeg: boat.yaw_deg,
+            dutyRatio: 0,
+            pidTerms: { p: 0, i: 0, d: 0 },
+            shouldDisengage: false,
+            reason: `정지 안정화 확인 중 (${Math.round(heldMs)}/${Math.round(cfg.arriveHoldMs)}ms)`,
+            nextState: {
+              phase: 'DECEL_COAST',
+              lostSinceMs: null,
+              prevYawDeg: boat.yaw_deg,
+              prevYawMs: nowMs,
+              integralDegSec: 0,
+              wallEscapeUntilMs: null,
+              lastRudderDeg: 0,
+              prevX: boat.x_m,
+              prevY: boat.y_m,
+              prevPosMs: nowMs,
+              brakeUntilMs: null,
+              arrivedSinceMs: since,
+              ...nt,
+            },
+          };
+        }
+      }
       return {
         throttlePct: 0,
         rudderDeg: 0,
@@ -328,6 +368,7 @@ export function computeMarineGuidance(
           prevY: boat.y_m,
           prevPosMs: nowMs,
           brakeUntilMs: null,
+          arrivedSinceMs: prevState.arrivedSinceMs ?? nowMs,
           ...nt,
         },
       };
@@ -359,6 +400,7 @@ export function computeMarineGuidance(
         prevY: boat.y_m,
         prevPosMs: nowMs,
         brakeUntilMs: null,
+        arrivedSinceMs: null,
         ...nt,
       },
     };

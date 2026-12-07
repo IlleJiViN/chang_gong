@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -239,6 +241,101 @@ class FrozenStaticMap:
     mapped_ids: list[int]
     co_visible_edges: list[tuple[int, int]]
     frame_count: int
+    isolated_registered_ids: tuple[int, ...] = ()
+    frame_size_px: tuple[int, int] | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        sk = None
+        if self.servo_kinematics is not None:
+            sk = {
+                "base_pan_deg": float(self.servo_kinematics.base_pan_deg),
+                "base_tilt_deg": float(self.servo_kinematics.base_tilt_deg),
+                "base_wfc": [[float(v) for v in row] for row in self.servo_kinematics.base_wfc],
+                "w_pan_rad_per_deg": [float(v) for v in self.servo_kinematics.w_pan_rad_per_deg],
+                "w_tilt_rad_per_deg": [float(v) for v in self.servo_kinematics.w_tilt_rad_per_deg],
+                "rms_deg": float(self.servo_kinematics.rms_deg),
+            }
+        return {
+            "version": 1,
+            "world_tags": {
+                str(tid): [[float(v) for v in corner] for corner in pts]
+                for tid, pts in sorted(self.world_tags.items())
+            },
+            "tag_centers_xy": {
+                str(tid): [float(xy[0]), float(xy[1])]
+                for tid, xy in sorted(self.tag_centers_xy.items())
+            },
+            "mount_center": [float(v) for v in self.mount_center],
+            "servo_kinematics": sk,
+            "target_xy": [float(self.target_xy[0]), float(self.target_xy[1])] if self.target_xy is not None else None,
+            "rms_px": float(self.rms_px),
+            "mapped_ids": [int(t) for t in self.mapped_ids],
+            "co_visible_edges": [[int(a), int(b)] for a, b in self.co_visible_edges],
+            "isolated_registered_ids": [int(t) for t in self.isolated_registered_ids],
+            "frame_count": int(self.frame_count),
+            "frame_size_px": [int(self.frame_size_px[0]), int(self.frame_size_px[1])] if self.frame_size_px else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> "FrozenStaticMap":
+        world_tags = {
+            int(tid): np.asarray(pts, dtype=np.float64).reshape(4, 3)
+            for tid, pts in dict(data["world_tags"]).items()  # type: ignore[arg-type]
+        }
+        tag_centers_xy = {
+            int(tid): (float(xy[0]), float(xy[1]))
+            for tid, xy in dict(data["tag_centers_xy"]).items()  # type: ignore[arg-type]
+        }
+        mount_center = np.asarray(data["mount_center"], dtype=np.float64).reshape(3)
+        sk_raw = data.get("servo_kinematics")
+        sk = None
+        if isinstance(sk_raw, dict):
+            sk = ServoKinematics(
+                base_pan_deg=float(sk_raw["base_pan_deg"]),
+                base_tilt_deg=float(sk_raw["base_tilt_deg"]),
+                base_wfc=np.asarray(sk_raw["base_wfc"], dtype=np.float64).reshape(3, 3),
+                w_pan_rad_per_deg=np.asarray(sk_raw["w_pan_rad_per_deg"], dtype=np.float64).reshape(3),
+                w_tilt_rad_per_deg=np.asarray(sk_raw["w_tilt_rad_per_deg"], dtype=np.float64).reshape(3),
+                rms_deg=float(sk_raw["rms_deg"]),
+            )
+        t_raw = data.get("target_xy")
+        target_xy = (float(t_raw[0]), float(t_raw[1])) if isinstance(t_raw, (list, tuple)) and len(t_raw) == 2 else None
+        fs_raw = data.get("frame_size_px")
+        frame_size = (int(fs_raw[0]), int(fs_raw[1])) if isinstance(fs_raw, (list, tuple)) and len(fs_raw) == 2 else None
+        return cls(
+            world_tags=world_tags,
+            tag_centers_xy=tag_centers_xy,
+            mount_center=mount_center,
+            servo_kinematics=sk,
+            target_xy=target_xy,
+            rms_px=float(data["rms_px"]),
+            mapped_ids=[int(t) for t in data.get("mapped_ids", [])],  # type: ignore[attr-defined]
+            co_visible_edges=[(int(e[0]), int(e[1])) for e in data.get("co_visible_edges", [])],  # type: ignore[attr-defined]
+            isolated_registered_ids=tuple(int(t) for t in data.get("isolated_registered_ids", [])),  # type: ignore[attr-defined]
+            frame_count=int(data.get("frame_count", 0)),
+            frame_size_px=frame_size,
+        )
+
+
+def save_frozen_map(path: Path, frozen: FrozenStaticMap) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(frozen.to_dict(), indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def load_frozen_map(path: Path) -> FrozenStaticMap | None:
+    path = Path(path)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not data.get("world_tags"):
+            return None
+        return FrozenStaticMap.from_dict(data)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 @dataclass
@@ -433,6 +530,167 @@ class StaticMapBuilder:
                 if len(selected) >= max_keyframes:
                     return selected
         return selected
+
+    def _canonical_se2_align(
+        self,
+        tags_map: dict[int, np.ndarray],
+        cam_center: np.ndarray,
+    ) -> tuple[dict[int, np.ndarray], dict[int, tuple[float, float]], np.ndarray]:
+        centers_xy: dict[int, np.ndarray] = {tid: pts.mean(axis=0)[:2] for tid, pts in tags_map.items()}
+        cardinal_centers = {tid: centers_xy[tid] for tid in sorted(tags_map.keys()) if tid in self._CARDINAL_DIRS}
+        alpha = 0.0
+        origin_xy = np.zeros(2, dtype=np.float64)
+
+        if len(cardinal_centers) >= 2:
+            if (1 in cardinal_centers and 2 in cardinal_centers) and (3 in cardinal_centers and 4 in cardinal_centers):
+                origin_xy = 0.5 * (
+                    0.5 * (cardinal_centers[1] + cardinal_centers[2])
+                    + 0.5 * (cardinal_centers[3] + cardinal_centers[4])
+                )
+            elif 1 in cardinal_centers and 2 in cardinal_centers:
+                origin_xy = 0.5 * (cardinal_centers[1] + cardinal_centers[2])
+            elif 3 in cardinal_centers and 4 in cardinal_centers:
+                origin_xy = 0.5 * (cardinal_centers[3] + cardinal_centers[4])
+            else:
+                origin_xy = np.mean(np.vstack(list(cardinal_centers.values())), axis=0)
+
+            sin_sum = 0.0
+            cos_sum = 0.0
+            if (1 in cardinal_centers and 2 in cardinal_centers) or (3 in cardinal_centers and 4 in cardinal_centers):
+                for tid, p_xy in cardinal_centers.items():
+                    q = p_xy - origin_xy
+                    d = self._CARDINAL_DIRS[tid]
+                    sin_sum += float(q[0] * d[1] - q[1] * d[0])
+                    cos_sum += float(q[0] * d[0] + q[1] * d[1])
+                if math.hypot(sin_sum, cos_sum) > 1e-6:
+                    alpha = math.atan2(sin_sum, cos_sum)
+            else:
+                cids = sorted(cardinal_centers.keys())
+                for ia in range(len(cids)):
+                    for ib in range(ia + 1, len(cids)):
+                        ta, tb = cids[ia], cids[ib]
+                        q = cardinal_centers[tb] - cardinal_centers[ta]
+                        da = self._CARDINAL_DIRS[ta]
+                        db = self._CARDINAL_DIRS[tb]
+                        d = (db[0] - da[0], db[1] - da[1])
+                        sin_sum += float(q[0] * d[1] - q[1] * d[0])
+                        cos_sum += float(q[0] * d[0] + q[1] * d[1])
+                if math.hypot(sin_sum, cos_sum) > 1e-6:
+                    alpha = math.atan2(sin_sum, cos_sum)
+                rz_tmp = _rot_z(alpha)[:2, :2]
+                offsets = [
+                    rz_tmp @ p_xy - self._nominal_anchor_radius_m * np.array(self._CARDINAL_DIRS[tid], dtype=np.float64)
+                    for tid, p_xy in cardinal_centers.items()
+                ]
+                mean_offset = np.mean(np.vstack(offsets), axis=0)
+                origin_xy = rz_tmp.T @ mean_offset
+
+        rz_align = _rot_z(alpha)
+        origin_3d = np.array([float(origin_xy[0]), float(origin_xy[1]), 0.0], dtype=np.float64)
+        aligned_tags: dict[int, np.ndarray] = {}
+        aligned_centers_xy: dict[int, tuple[float, float]] = {}
+        for tid in sorted(tags_map.keys()):
+            pts_al = (tags_map[tid] - origin_3d) @ rz_align.T
+            pts_al[:, 2] = self._floor_z_m
+            aligned_tags[tid] = pts_al
+            ctr = pts_al.mean(axis=0)
+            aligned_centers_xy[tid] = (round(float(ctr[0]), 4), round(float(ctr[1]), 4))
+        mount_al = (cam_center - origin_3d) @ rz_align.T
+        return aligned_tags, aligned_centers_xy, mount_al
+
+    def _register_isolated_tag(
+        self,
+        tid: int,
+        mount_center: np.ndarray,
+        servo_kin: ServoKinematics,
+    ) -> np.ndarray | None:
+        obs_frames: list[tuple[np.ndarray, np.ndarray]] = []
+        est_poses: list[tuple[float, float, float]] = []
+        for rec in self._frames:
+            view = rec.views.get(tid)
+            if view is None:
+                continue
+            wfc = servo_kin.predict_wfc(rec.pan_deg, rec.tilt_deg)
+            rays_w = view.c_unit @ wfc.T
+            if (rays_w[:, 2] >= -1e-4).any():
+                continue
+            scales = (self._floor_z_m - mount_center[2]) / rays_w[:, 2]
+            w4 = mount_center + rays_w * scales[:, None]
+            if not np.isfinite(w4).all():
+                continue
+            sides = [float(np.linalg.norm(w4[(k + 1) % 4] - w4[k])) for k in range(4)]
+            mean_side = sum(sides) / 4.0
+            if not (0.65 * self._tag_size_m <= mean_side <= 1.40 * self._tag_size_m):
+                continue
+            ctr = w4.mean(axis=0)
+            if math.hypot(float(ctr[0]), float(ctr[1])) > self._tank_radius_m + 0.25:
+                continue
+            obs_x = 0.5 * ((w4[1] - w4[0]) + (w4[2] - w4[3]))
+            if math.hypot(float(obs_x[0]), float(obs_x[1])) < 1e-6:
+                continue
+            yaw = math.atan2(float(obs_x[1]), float(obs_x[0]))
+            est_poses.append((float(ctr[0]), float(ctr[1]), yaw))
+            obs_frames.append((wfc, view.obs_px))
+
+        if not obs_frames:
+            return None
+
+        params = np.array(
+            [
+                float(np.median([p[0] for p in est_poses])),
+                float(np.median([p[1] for p in est_poses])),
+                _circular_median_rad([p[2] for p in est_poses]),
+            ],
+            dtype=np.float64,
+        )
+
+        def _iso_res(p: np.ndarray) -> np.ndarray:
+            pts = tag_corners_from_pose(float(p[0]), float(p[1]), float(p[2]), self._tag_size_m, self._floor_z_m)
+            out: list[np.ndarray] = []
+            for wfc_k, px_k in obs_frames[:10]:
+                rot = wfc_k.T
+                trans = -rot @ mount_center
+                rv, _ = cv2.Rodrigues(rot)
+                proj, _ = cv2.projectPoints(pts, rv, trans, self._K, self._dist)
+                out.append((proj.reshape(4, 2) - px_k).reshape(-1))
+            return np.concatenate(out)
+
+        r_cur = _iso_res(params)
+        cost_cur = float(np.dot(r_cur, r_cur))
+        lam = 1e-2
+        eps = 1e-5
+        for _ in range(10):
+            jac = np.empty((len(r_cur), 3), dtype=np.float64)
+            for j in range(3):
+                p_p = params.copy()
+                p_p[j] += eps
+                jac[:, j] = (_iso_res(p_p) - r_cur) / eps
+            jtj = jac.T @ jac
+            jtr = jac.T @ r_cur
+            diag = np.maximum(np.diag(jtj), 1e-6)
+            accepted = False
+            for _try in range(4):
+                try:
+                    step = -np.linalg.solve(jtj + lam * np.diag(diag), jtr)
+                except np.linalg.LinAlgError:
+                    lam *= 10.0
+                    continue
+                cand = params + step
+                r_c = _iso_res(cand)
+                c_c = float(np.dot(r_c, r_c))
+                if c_c < cost_cur:
+                    params, r_cur, cost_cur = cand, r_c, c_c
+                    lam = max(1e-6, lam * 0.3)
+                    accepted = True
+                    break
+                lam *= 5.0
+            if not accepted or float(np.linalg.norm(jtr)) < 1e-5:
+                break
+
+        rms_iso = float(np.sqrt(np.mean(np.sum(r_cur.reshape(-1, 2) ** 2, axis=1))))
+        if not math.isfinite(rms_iso) or rms_iso > 12.0:
+            return None
+        return tag_corners_from_pose(float(params[0]), float(params[1]), float(params[2]), self._tag_size_m, self._floor_z_m)
 
     def build(self) -> FrozenStaticMap | None:
         if len(self._frames) < 2:
@@ -629,80 +887,57 @@ class StaticMapBuilder:
             return None
 
         # Stage 6: Pure SE(2) canonical alignment to tank center & E/W/S/N axes (no scaling!).
-        centers_xy: dict[int, np.ndarray] = {
-            tid: tags_opt[tid].mean(axis=0)[:2] for tid in connected_ids
-        }
-        cardinal_centers = {tid: centers_xy[tid] for tid in connected_ids if tid in self._CARDINAL_DIRS}
-        alpha = 0.0
-        origin_xy = np.zeros(2, dtype=np.float64)
-
-        if len(cardinal_centers) >= 2:
-            # First find optimal in-plane rotation alpha aligning observed layout to cardinal directions.
-            if (1 in cardinal_centers and 2 in cardinal_centers) and (3 in cardinal_centers and 4 in cardinal_centers):
-                origin_xy = 0.5 * (
-                    0.5 * (cardinal_centers[1] + cardinal_centers[2])
-                    + 0.5 * (cardinal_centers[3] + cardinal_centers[4])
-                )
-            elif 1 in cardinal_centers and 2 in cardinal_centers:
-                origin_xy = 0.5 * (cardinal_centers[1] + cardinal_centers[2])
-            elif 3 in cardinal_centers and 4 in cardinal_centers:
-                origin_xy = 0.5 * (cardinal_centers[3] + cardinal_centers[4])
-            else:
-                origin_xy = np.mean(np.vstack(list(cardinal_centers.values())), axis=0)
-
-            sin_sum = 0.0
-            cos_sum = 0.0
-            if (1 in cardinal_centers and 2 in cardinal_centers) or (3 in cardinal_centers and 4 in cardinal_centers):
-                for tid, p_xy in cardinal_centers.items():
-                    q = p_xy - origin_xy
-                    d = self._CARDINAL_DIRS[tid]
-                    sin_sum += float(q[0] * d[1] - q[1] * d[0])
-                    cos_sum += float(q[0] * d[0] + q[1] * d[1])
-                if math.hypot(sin_sum, cos_sum) > 1e-6:
-                    alpha = math.atan2(sin_sum, cos_sum)
-            else:
-                # Pairwise chord Procrustes (handles 2 adjacent tags without shifting center to chord midpoint).
-                cids = sorted(cardinal_centers.keys())
-                for ia in range(len(cids)):
-                    for ib in range(ia + 1, len(cids)):
-                        ta, tb = cids[ia], cids[ib]
-                        q = cardinal_centers[tb] - cardinal_centers[ta]
-                        da = self._CARDINAL_DIRS[ta]
-                        db = self._CARDINAL_DIRS[tb]
-                        d = (db[0] - da[0], db[1] - da[1])
-                        sin_sum += float(q[0] * d[1] - q[1] * d[0])
-                        cos_sum += float(q[0] * d[0] + q[1] * d[1])
-                if math.hypot(sin_sum, cos_sum) > 1e-6:
-                    alpha = math.atan2(sin_sum, cos_sum)
-                # Shift origin so observed tags sit symmetrically around nominal cardinal directions.
-                rz_tmp = _rot_z(alpha)[:2, :2]
-                offsets = [
-                    rz_tmp @ p_xy - self._nominal_anchor_radius_m * np.array(self._CARDINAL_DIRS[tid], dtype=np.float64)
-                    for tid, p_xy in cardinal_centers.items()
-                ]
-                mean_offset = np.mean(np.vstack(offsets), axis=0)
-                origin_xy = rz_tmp.T @ mean_offset
-
-        rz_align = _rot_z(alpha)
-        origin_3d = np.array([float(origin_xy[0]), float(origin_xy[1]), 0.0], dtype=np.float64)
-
-        aligned_tags: dict[int, np.ndarray] = {}
-        aligned_centers_xy: dict[int, tuple[float, float]] = {}
-        for tid in connected_ids:
-            pts_al = (tags_opt[tid] - origin_3d) @ rz_align.T
-            pts_al[:, 2] = self._floor_z_m
-            aligned_tags[tid] = pts_al
-            ctr = pts_al.mean(axis=0)
-            aligned_centers_xy[tid] = (round(float(ctr[0]), 4), round(float(ctr[1]), 4))
-
-        mount_center = (c_opt - origin_3d) @ rz_align.T
+        aligned_tags, aligned_centers_xy, mount_center = self._canonical_se2_align(tags_opt, c_opt)
         if mount_center[2] <= self._water_z_m:
             return None
 
         # Stage 7: Recover aligned per-frame rotations via Wahba SVD and fit ServoKinematics.
         servo_samples: list[tuple[float, float, np.ndarray]] = []
+        for rec in self._frames:
+            tids_k = [tid for tid in rec.key if tid in aligned_tags]
+            if not tids_k:
+                continue
+            pts_k = np.vstack([aligned_tags[tid] for tid in tids_k])
+            rays_k = np.vstack([rec.views[tid].c_unit for tid in tids_k])
+            wfc_k = wahba_rotation(mount_center, pts_k, rays_k)
+            if wfc_k is not None:
+                servo_samples.append((rec.pan_deg, rec.tilt_deg, wfc_k))
+
+        servo_kin = fit_servo_kinematics(servo_samples)
+
+        # Stage 7.5: Register isolated (never co-visible) floor tags via ServoKinematics + LM refinement.
+        isolated_ids: list[int] = []
+        if servo_kin is not None and servo_kin.rms_deg <= 6.0:
+            seen_all = sorted({tid for rec in self._frames for tid in rec.views})
+            missing_conn = [tid for tid in seen_all if tid not in aligned_tags and tid in self._expected_ids]
+            for tid in missing_conn:
+                iso_pts = self._register_isolated_tag(tid, mount_center, servo_kin)
+                if iso_pts is not None:
+                    aligned_tags[tid] = iso_pts
+                    ctr_i = iso_pts.mean(axis=0)
+                    aligned_centers_xy[tid] = (round(float(ctr_i[0]), 4), round(float(ctr_i[1]), 4))
+                    isolated_ids.append(tid)
+            if isolated_ids:
+                aligned_tags, aligned_centers_xy, mount_center = self._canonical_se2_align(aligned_tags, mount_center)
+                if mount_center[2] <= self._water_z_m:
+                    return None
+                servo_samples = []
+                for rec in self._frames:
+                    tids_k = [tid for tid in rec.key if tid in aligned_tags]
+                    if not tids_k:
+                        continue
+                    pts_k = np.vstack([aligned_tags[tid] for tid in tids_k])
+                    rays_k = np.vstack([rec.views[tid].c_unit for tid in tids_k])
+                    wfc_k = wahba_rotation(mount_center, pts_k, rays_k)
+                    if wfc_k is not None:
+                        servo_samples.append((rec.pan_deg, rec.tilt_deg, wfc_k))
+                servo_kin = fit_servo_kinematics(servo_samples) or servo_kin
+
+        # Stage 8: Collect multi-view static victim projections across all aligned tags.
         target_hits: list[np.ndarray] = []
         for rec in self._frames:
+            if rec.target_ray_cam is None:
+                continue
             tids_k = [tid for tid in rec.key if tid in aligned_tags]
             if not tids_k:
                 continue
@@ -711,17 +946,11 @@ class StaticMapBuilder:
             wfc_k = wahba_rotation(mount_center, pts_k, rays_k)
             if wfc_k is None:
                 continue
-            servo_samples.append((rec.pan_deg, rec.tilt_deg, wfc_k))
-
-            # Stage 8: Collect multi-view static victim projections.
-            if rec.target_ray_cam is not None:
-                ray_w = wfc_k @ rec.target_ray_cam
-                if ray_w[2] < -1e-3 * float(np.linalg.norm(ray_w)):
-                    hit = mount_center + ((self._water_z_m - mount_center[2]) / ray_w[2]) * ray_w
-                    if np.isfinite(hit).all() and math.hypot(float(hit[0]), float(hit[1])) <= self._tank_radius_m + 0.08:
-                        target_hits.append(hit[:2])
-
-        servo_kin = fit_servo_kinematics(servo_samples)
+            ray_w = wfc_k @ rec.target_ray_cam
+            if ray_w[2] < -1e-3 * float(np.linalg.norm(ray_w)):
+                hit = mount_center + ((self._water_z_m - mount_center[2]) / ray_w[2]) * ray_w
+                if np.isfinite(hit).all() and math.hypot(float(hit[0]), float(hit[1])) <= self._tank_radius_m + 0.08:
+                    target_hits.append(hit[:2])
 
         frozen_target_xy: tuple[float, float] | None = None
         if target_hits:
@@ -741,7 +970,8 @@ class StaticMapBuilder:
             servo_kinematics=servo_kin,
             target_xy=frozen_target_xy,
             rms_px=round(rms_px, 2),
-            mapped_ids=connected_ids,
+            mapped_ids=sorted(aligned_tags.keys()),
             co_visible_edges=sorted(pair_obs.keys()),
+            isolated_registered_ids=tuple(sorted(isolated_ids)),
             frame_count=len(self._frames),
         )

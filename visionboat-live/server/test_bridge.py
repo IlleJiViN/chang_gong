@@ -729,6 +729,59 @@ class AutopilotTests(unittest.TestCase):
         finally:
             app.close()
 
+    def test_identify_drag_tau_from_coasting_telemetry_and_arrive_hold_stability(self):
+        import math
+        from server.autopilot import AutopilotConfig, GuidanceState, compute_marine_guidance
+
+        app = Application({"VISIONBOAT_STATIC_TARGET": "1"})
+        try:
+            # Inject exponential coasting decay v(t) = 0.45 * exp(-t / 0.60)
+            for k in range(15):
+                dt_s = k * 0.06
+                app.telemetry.states.append({
+                    "t_ms": 1000.0 + dt_s * 1000.0,
+                    "speed_mps": 0.45 * math.exp(-dt_s / 0.60),
+                    "throttle_pct": 0,
+                    "source": "camera",
+                })
+            status, body = app.handle("GET", "/api/autopilot/identify_drag")
+            self.assertEqual(status, 200)
+            self.assertIsNotNone(body["estimated_drag_tau_s"])
+            self.assertAlmostEqual(body["estimated_drag_tau_s"], 0.60, delta=0.05)
+            self.assertIsNotNone(body["r_squared"])
+            self.assertGreater(body["r_squared"], 0.98)
+            self.assertGreaterEqual(body["segments_used"], 1)
+        finally:
+            app.close()
+
+        # Verify arrive_hold_ms=350 requires calm rest stability before ARRIVED disengage
+        cfg = AutopilotConfig(stop_dist_m=0.24, arrive_hold_ms=350.0, arrive_max_speed_mps=0.05)
+        boat = {
+            "x_m": 0.05,
+            "y_m": 0.0,
+            "yaw_deg": 0.0,
+            "vx_mps": 0.01,
+            "vy_mps": 0.0,
+            "pose_source": "camera",
+            "vision_age_ms": 20,
+            "pos_sigma_m": 0.015,
+        }
+        target = {"x_m": 0.25, "y_m": 0.0}
+
+        out0 = compute_marine_guidance(boat, target, 1000.0, GuidanceState(), cfg)
+        self.assertEqual(out0["phase"], "DECEL_COAST")
+        self.assertFalse(out0["should_disengage"])
+        self.assertEqual(out0["throttle_pct"], 0)
+
+        out1 = compute_marine_guidance(boat, target, 1200.0, out0["next_state"], cfg)
+        self.assertEqual(out1["phase"], "DECEL_COAST")
+        self.assertFalse(out1["should_disengage"])
+
+        out2 = compute_marine_guidance(boat, target, 1380.0, out1["next_state"], cfg)
+        self.assertEqual(out2["phase"], "ARRIVED")
+        self.assertTrue(out2["should_disengage"])
+        self.assertEqual(out2["throttle_pct"], 0)
+
 
 if __name__ == '__main__':
     unittest.main()

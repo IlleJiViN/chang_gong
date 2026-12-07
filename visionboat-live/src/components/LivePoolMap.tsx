@@ -1,6 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { currentPoseSource, DISPLAY_MAX_AGE_MS, parseTelemetry, type CameraPose, type LiveTelemetry, type PoolPoint, type PoseSource, type TelemetryPoint } from '../api/telemetryApi';
+import { useSharedCameraStatus } from '../api/liveFeedStore';
 import { TANK_DIMENSIONS } from '../simulation/kinematics';
+
+type AnchorMarker = { id: number; label: string; xy: [number, number]; visible: boolean; mapped: boolean };
+type CameraMapOverlay = {
+  world_map?: {
+    map_frozen?: boolean;
+    anchors?: Record<string, { id: number; label: string; visible: boolean; mapped: boolean; world_xy_m: [number, number] | null }>;
+  } | null;
+  calibration?: {
+    map_frozen?: boolean;
+    learned_anchor_xy?: Record<string, [number, number]>;
+  } | null;
+};
 
 type Feed = { receivedAt: number; roundTripMs: number; data: LiveTelemetry };
 type SeriesName = 'speed_mps' | 'yaw_rate_dps' | 'position_residual_m' | 'throttle_pct';
@@ -83,7 +96,70 @@ function drawMarker(ctx: CanvasRenderingContext2D, item: CameraPose | PoolPoint,
   ctx.restore();
 }
 
-function PoolCanvas({ history, pose, raw, target }: MapSnapshot & { history: TelemetryPoint[] }) {
+function drawAnchorMarker(ctx: CanvasRenderingContext2D, anchor: AnchorMarker) {
+  const [x, y] = mapPoint(anchor.xy[0], anchor.xy[1]);
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.fillStyle = anchor.visible ? '#059669' : anchor.mapped ? '#0f766e' : '#94a3b8';
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.rect(-5, -5, 10, 10);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#0f172a';
+  ctx.font = 'bold 10px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(`#${anchor.id}`, 0, -8);
+  ctx.restore();
+}
+
+function drawSafetyStandoff(ctx: CanvasRenderingContext2D, target: PoolPoint, safeRadiusM = 0.24) {
+  const [tx, ty] = mapPoint(target.x_m, target.y_m);
+  const safePx = (safeRadiusM / radius) * innerRadius;
+  ctx.save();
+  ctx.setLineDash([5, 4]);
+  ctx.strokeStyle = 'rgba(186, 107, 12, 0.55)';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.arc(tx, ty, safePx, 0, 2 * Math.PI);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+
+function drawCoastVector(ctx: CanvasRenderingContext2D, pose: CameraPose, velXY: [number, number] | null | undefined, tauTotal = 0.65) {
+  if (!velXY) return;
+  const speed = Math.hypot(velXY[0], velXY[1]);
+  if (speed < 0.03) return;
+  const endX = pose.x_m + velXY[0] * tauTotal;
+  const endY = pose.y_m + velXY[1] * tauTotal;
+  const [x0, y0] = mapPoint(pose.x_m, pose.y_m);
+  const [x1, y1] = mapPoint(endX, endY);
+  ctx.save();
+  ctx.strokeStyle = '#e11d48';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([4, 3]);
+  ctx.beginPath();
+  ctx.moveTo(x0, y0);
+  ctx.lineTo(x1, y1);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = '#e11d48';
+  ctx.beginPath();
+  ctx.arc(x1, y1, 3.5, 0, 2 * Math.PI);
+  ctx.fill();
+  ctx.restore();
+}
+
+function PoolCanvas({
+  history,
+  pose,
+  raw,
+  target,
+  anchors,
+  velocityXY,
+}: MapSnapshot & { history: TelemetryPoint[]; anchors: AnchorMarker[]; velocityXY?: [number, number] | null }) {
   const ref = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
@@ -121,6 +197,8 @@ function PoolCanvas({ history, pose, raw, target }: MapSnapshot & { history: Tel
 
     drawTrail(ctx, history, true);
     drawTrail(ctx, history, false);
+    if (target) drawSafetyStandoff(ctx, target, 0.24);
+    for (const anchor of anchors) drawAnchorMarker(ctx, anchor);
     ctx.restore();
     ctx.fillStyle = muted;
     ctx.font = '12px system-ui, sans-serif';
@@ -135,10 +213,13 @@ function PoolCanvas({ history, pose, raw, target }: MapSnapshot & { history: Tel
 
     if (target) drawMarker(ctx, target, copper, false);
     if (raw) drawMarker(ctx, raw, teal, true);
-    if (pose) drawMarker(ctx, pose, blue, false);
-  }, [history, pose, raw, target]);
+    if (pose) {
+      drawCoastVector(ctx, pose, velocityXY);
+      drawMarker(ctx, pose, blue, false);
+    }
+  }, [history, pose, raw, target, anchors, velocityXY]);
 
-  return <canvas ref={ref} width={mapSize * 2} height={mapSize * 2} role="img" aria-label="원형 수조 지도. 수조 중심을 기준으로 보트와 목표의 위치 및 지난 경로를 표시합니다." className="aspect-square w-full" />;
+  return <canvas ref={ref} width={mapSize * 2} height={mapSize * 2} role="img" aria-label="원형 수조 지도. 수조 중심을 기준으로 보트와 목표의 위치, 앵커 태그 및 안전 이격반경을 표시합니다." className="aspect-square w-full" />;
 }
 
 function Sparkline({ series, factor = 1, history, title, unit, color }: {
@@ -211,6 +292,19 @@ function Metric({ label, value }: { label: string; value: string }) {
 export function LivePoolMap({ now }: { now: number }) {
   const [feed, setFeed] = useState<Feed | null>(null);
   const [unavailable, setUnavailable] = useState(false);
+  const camOverlay = useSharedCameraStatus<CameraMapOverlay>(true).data;
+  const mapFrozen = Boolean(camOverlay?.calibration?.map_frozen || camOverlay?.world_map?.map_frozen);
+  const anchors = useMemo<AnchorMarker[]>(() => {
+    const rawAnchors = camOverlay?.world_map?.anchors ?? {};
+    const learned = camOverlay?.calibration?.learned_anchor_xy ?? {};
+    return Object.values(rawAnchors)
+      .map((a) => {
+        const xy = learned[String(a.id)] ?? a.world_xy_m;
+        if (!xy) return null;
+        return { id: a.id, label: a.label, xy, visible: Boolean(a.visible), mapped: Boolean(a.mapped) };
+      })
+      .filter((x): x is AnchorMarker => x !== null);
+  }, [camOverlay]);
 
   useEffect(() => {
     const lifecycle = new AbortController();
@@ -272,6 +366,7 @@ export function LivePoolMap({ now }: { now: number }) {
           <p className="mt-0.5 text-xs text-slate-600">지름 {(2 * radius).toFixed(2)} m · 수조 중심 원점 · 단위 m</p>
         </div>
         <div className="flex flex-wrap gap-2 text-xs font-semibold">
+          {mapFrozen && <span className="rounded-full bg-emerald-100 px-3 py-1.5 text-emerald-900">MAP FROZEN</span>}
           {!unavailable && data && <span data-testid="telemetry-mode" className="rounded-full bg-slate-100 px-3 py-1.5 text-slate-700">{data.mode === 'mock' ? '모의 중계' : '실물 중계'}</span>}
           <span data-testid="vision-status" className={`rounded-full px-3 py-1.5 ${pose ? 'bg-teal-50 text-teal-800' : 'bg-amber-50 text-amber-900'}`}>{status}</span>
         </div>
@@ -280,10 +375,10 @@ export function LivePoolMap({ now }: { now: number }) {
       <div className="grid gap-5 p-5 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] xl:grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)_minmax(0,0.9fr)]">
         <div className="min-w-0">
           <div className="mx-auto max-w-[29rem] rounded-xl border border-slate-200 bg-[#f7fbfd]">
-            <PoolCanvas history={history} pose={pose} raw={raw} target={target} />
+            <PoolCanvas history={history} pose={pose} raw={raw} target={target} anchors={anchors} velocityXY={data?.velocity_xy_mps} />
           </div>
           <div className="mt-3 flex flex-wrap justify-center gap-x-4 gap-y-1 text-xs font-medium">
-            <span className="text-blue-800">▶ 추정 위치·경로</span><span className="text-teal-800">▷ 카메라 위치·경로</span><span className="text-amber-800">● 목표</span>
+            <span className="text-blue-800">▶ 추정 위치</span><span className="text-rose-700">--- 예측 활주</span><span className="text-amber-800">● 목표 (◌ 0.24m)</span><span className="text-emerald-800">■ 바닥 태그</span>
           </div>
           <span className="sr-only" data-testid="vision-boat">{pose ? coordinateText(pose) : ''}</span>
           <span className="sr-only" data-testid="vision-target">{target ? coordinateText(target) : ''}</span>
@@ -302,6 +397,7 @@ export function LivePoolMap({ now }: { now: number }) {
             <Metric label="IMU 경과" value={ageText(imuAge)} />
             <Metric label="카메라·IMU 시각 차이" value={numberText(pose && imuAge !== null && imuAge < 250 ? data?.skew_ms : null, 0, ' ms')} />
             <Metric label="위치 보정량" value={numberText(pose && data?.position_residual_m != null ? data.position_residual_m * 100 : null, 1, ' cm')} />
+            <Metric label="위치 불확실성(σ)" value={numberText(data?.pos_sigma_m != null ? data.pos_sigma_m * 100 : null, 1, ' cm')} />
             <Metric label="방향 보정량" value={numberText(pose ? data?.yaw_residual_deg : null, 1, '°')} />
           </dl>
         </div>

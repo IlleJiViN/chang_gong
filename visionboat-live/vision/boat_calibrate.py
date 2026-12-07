@@ -89,7 +89,9 @@ def main():
     parser.add_argument("--cols", required=True, type=int, help="horizontal count of inner corners")
     parser.add_argument("--rows", required=True, type=int, help="vertical count of inner corners")
     parser.add_argument("--square-m", required=True, type=float, help="side length of one square in metres")
-    parser.add_argument("--layout", required=True, type=Path, help="JSON with measured tank and AprilTag geometry")
+    parser.add_argument("--layout", required=False, type=Path, default=None, help="JSON with measured tank and AprilTag geometry (optional with --intrinsics-only)")
+    parser.add_argument("--intrinsics-only", action="store_true", help="output frame_size_px, camera_matrix, and dist_coeffs only (autoloaded by camera_stream.py)")
+    parser.add_argument("--overwrite", action="store_true", help="overwrite output JSON if it already exists")
     parser.add_argument("--output", required=True, type=Path, help="new calibration JSON file")
     parser.add_argument("images", nargs="+", type=Path, help="checkerboard photo paths")
     args = parser.parse_args()
@@ -98,30 +100,43 @@ def main():
         parser.error("--cols and --rows must both be at least 3")
     if not math.isfinite(args.square_m) or args.square_m <= 0:
         parser.error("--square-m must be a positive finite length")
-    if args.output.exists():
+    if args.output.exists() and not args.overwrite:
         parser.error(f"output already exists: {args.output}")
+    if not args.intrinsics_only and args.layout is None:
+        parser.error("--layout is required unless --intrinsics-only is set")
 
     try:
-        layout = json.loads(args.layout.read_text(encoding="utf-8"))
-        if not isinstance(layout, dict):
-            raise ValueError("layout must contain a JSON object")
-        if "world_tags" not in layout or "boat" not in layout:
-            raise ValueError("layout must provide world_tags and boat")
+        layout = None
+        if args.layout is not None:
+            layout = json.loads(args.layout.read_text(encoding="utf-8"))
+            if not isinstance(layout, dict):
+                raise ValueError("layout must contain a JSON object")
+            if not args.intrinsics_only and ("world_tags" not in layout or "boat" not in layout):
+                raise ValueError("layout must provide world_tags and boat")
         frame_size, views, skipped = collect_views(args.images, args.cols, args.rows)
         if len(views) < MIN_VIEWS:
             for skipped_view in skipped:
                 print(f"Skipped {skipped_view['path']}: {skipped_view['reason']}", file=sys.stderr)
             raise ValueError(f"need at least {MIN_VIEWS} distinct detected views; found {len(views)}")
         matrix, distortion, rms, per_view = calibrate(frame_size, views, args.cols, args.rows, args.square_m)
-        calibration = {
-            **layout,
-            "frame_size_px": list(frame_size),
-            "camera_matrix": matrix.tolist(),
-            "dist_coeffs": distortion.reshape(-1).tolist(),
-        }
-        Calibration.from_dict(calibration)
+        if args.intrinsics_only:
+            calibration = {
+                "frame_size_px": list(frame_size),
+                "camera_matrix": matrix.tolist(),
+                "dist_coeffs": distortion.reshape(-1).tolist(),
+                "rms_reprojection_px": float(rms),
+            }
+        else:
+            calibration = {
+                **(layout or {}),
+                "frame_size_px": list(frame_size),
+                "camera_matrix": matrix.tolist(),
+                "dist_coeffs": distortion.reshape(-1).tolist(),
+            }
+            Calibration.from_dict(calibration)
         summary = {
             "output": str(args.output),
+            "intrinsics_only": bool(args.intrinsics_only),
             "frame_size_px": list(frame_size),
             "rms_reprojection_px": rms,
             "mean_reprojection_px": float(np.mean([view["mean_px"] for view in per_view])),
@@ -130,12 +145,15 @@ def main():
         }
         summary_json = json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False)
         calibration_json = json.dumps(calibration, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-        handle = args.output.open("x", encoding="utf-8")
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        mode = "w" if args.overwrite else "x"
+        handle = args.output.open(mode, encoding="utf-8")
         try:
             with handle:
                 handle.write(calibration_json)
         except OSError:
-            args.output.unlink(missing_ok=True)
+            if not args.overwrite:
+                args.output.unlink(missing_ok=True)
             raise
     except (AttributeError, KeyError, OSError, TypeError, ValueError, cv2.error) as exc:
         parser.error(str(exc))

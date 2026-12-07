@@ -12,7 +12,7 @@ import socket
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -37,7 +37,7 @@ from boat_vision import (  # noqa: E402
 from detect_pink import PinkDetector, draw_box  # noqa: E402
 from detect_yolo import YoloDetector  # noqa: E402
 from laptop_demo import ROLE_LABELS, annotate_tags, build_detector  # noqa: E402
-from pose_graph import ScanFrame, StaticMapBuilder  # noqa: E402
+from pose_graph import ScanFrame, StaticMapBuilder, load_frozen_map, save_frozen_map  # noqa: E402
 from session_recorder import VisionSessionRecorder  # noqa: E402
 from world_map import GlobalWorldMap  # noqa: E402
 
@@ -529,7 +529,11 @@ class _PanTiltTracker:
         self._last_obs_s: float = 0.0
         self._last_send_s: float = 0.0
         self._retry_after: float = 0.0
-        self._state: str = "patrolling" if self._patrol_enabled else ("searching" if self._enabled else "off")
+        self._state: str = (
+            "scanning"
+            if self._scan_once_enabled
+            else ("patrolling" if self._patrol_enabled else ("searching" if self._enabled else "off"))
+        )
         self._locked: bool = False
         self._error_px: tuple[float, float] | None = None
         self._error_norm: tuple[float, float] | None = None
@@ -1289,6 +1293,7 @@ def _load_base_calibration(
     *,
     fixed_tag_mm: float | None = None,
     boat_tag_mm: float | None = None,
+    intrinsics_path: Path | None = None,
 ) -> Calibration:
     env_fixed = os.environ.get("VISIONBOAT_FIXED_TAG_MM")
     env_boat = os.environ.get("VISIONBOAT_BOAT_TAG_MM")
@@ -1310,7 +1315,36 @@ def _load_base_calibration(
         kwargs["fixed_tag_size_m"] = eff_fixed_mm / 1000.0
     if eff_boat_mm is not None and eff_boat_mm > 0:
         kwargs["boat_tag_size_m"] = eff_boat_mm / 1000.0
-    return default_cardinal_calibration(**kwargs)
+    base = default_cardinal_calibration(**kwargs)
+
+    eff_intr_path = intrinsics_path if intrinsics_path is not None else (VISION_DIR / "intrinsics.local.json")
+    if eff_intr_path is not None and eff_intr_path.is_file():
+        try:
+            idata = json.loads(eff_intr_path.read_text(encoding="utf-8"))
+            fs = idata.get("frame_size_px")
+            k_mat = idata.get("camera_matrix")
+            d_coeffs = idata.get("dist_coeffs", [])
+            if isinstance(fs, list) and len(fs) == 2 and k_mat is not None:
+                mat = np.asarray(k_mat, dtype=np.float64).reshape(3, 3)
+                dist = np.asarray(d_coeffs, dtype=np.float64).reshape(-1)
+                if np.isfinite(mat).all() and mat[0, 0] > 0 and mat[1, 1] > 0 and np.isfinite(dist).all():
+                    return Calibration(
+                        (int(fs[0]), int(fs[1])),
+                        mat,
+                        dist,
+                        base.world_tags,
+                        base.boat_id,
+                        base.boat_tag_size_m,
+                        base.boat_forward_yaw_deg,
+                        base.boat_reference_offset_m,
+                        base.water_z_m,
+                        base.tag_family,
+                        base.max_reprojection_error_px,
+                        base.tank_bounds_xy_m,
+                    )
+        except Exception:
+            pass
+    return base
 
 
 def _infer_fixed_tag_size_m(cal: Calibration) -> float:
@@ -1343,6 +1377,9 @@ class CameraWorker:
         scan_once: bool = False,
         fixed_tag_mm: float | None = None,
         boat_tag_mm: float | None = None,
+        frozen_map_path: Path | None = None,
+        autoload_frozen_map: bool = True,
+        intrinsics_path: Path | None = None,
         sessions_dir: Path | str | None = None,
         rotate_deg: int = 90,
     ) -> None:
@@ -1356,7 +1393,15 @@ class CameraWorker:
             calibration_path,
             fixed_tag_mm=fixed_tag_mm,
             boat_tag_mm=boat_tag_mm,
+            intrinsics_path=intrinsics_path,
         )
+        self._frozen_map_path: Path | None = (
+            Path(frozen_map_path)
+            if frozen_map_path is not None
+            else (VISION_DIR / "frozen_map.local.json")
+        )
+        self._autoload_frozen_map: bool = bool(autoload_frozen_map and not scan_once and not patrol_enabled)
+        self._bucket_last_added: dict[tuple[object, ...], tuple[float, int]] = {}
         self._fixed_tag_size_m = (
             float(fixed_tag_mm) / 1000.0
             if fixed_tag_mm is not None and fixed_tag_mm > 0
@@ -1375,6 +1420,9 @@ class CameraWorker:
             "covisible_frames": 0,
             "seen_tag_ids": [],
             "co_visible_edges": [],
+            "isolated_registered_ids": [],
+            "loaded_from_disk": False,
+            "saved_path": None,
             "rms_px": None,
             "servo_rms_deg": None,
             "error": None,
@@ -1493,11 +1541,23 @@ class CameraWorker:
                 "covisible_frames": prog["covisible_frames"],
                 "seen_tag_ids": prog["seen_tag_ids"],
                 "co_visible_edges": prog["co_visible_edges"],
+                "isolated_registered_ids": [],
+                "loaded_from_disk": False,
+                "saved_path": None,
                 "rms_px": None,
                 "servo_rms_deg": None,
                 "error": "2개 이상 동시 관측된 바닥 태그가 부족해 글로벌 맵 동결에 실패했습니다.",
             }
             return dict(self._map_scan_status)
+        if self._vision_size is not None:
+            frozen = replace(frozen, frame_size_px=self._vision_size)
+        saved_path_str: str | None = None
+        if self._frozen_map_path is not None:
+            try:
+                save_frozen_map(self._frozen_map_path, frozen)
+                saved_path_str = self._frozen_map_path.name
+            except OSError:
+                saved_path_str = None
         vision.apply_frozen_map(frozen)
         self._world_map.set_frozen_static_map(frozen)
         self._last_cal_count = int(vision.calibration_count)
@@ -1509,6 +1569,9 @@ class CameraWorker:
             "covisible_frames": prog["covisible_frames"],
             "seen_tag_ids": frozen.mapped_ids,
             "co_visible_edges": [list(e) for e in frozen.co_visible_edges],
+            "isolated_registered_ids": list(frozen.isolated_registered_ids),
+            "loaded_from_disk": False,
+            "saved_path": saved_path_str,
             "rms_px": frozen.rms_px,
             "servo_rms_deg": servo_rms,
             "error": None,
@@ -2117,6 +2180,8 @@ class CameraWorker:
                             servo_tilt_deg=servo_tilt_pre,
                         )
                         self._vision_size = (w, h)
+                        self._world_map.unfreeze_static_map()
+                        self._bucket_last_added.clear()
                         self._map_builder = StaticMapBuilder(
                             scaled.camera_matrix,
                             scaled.dist_coeffs,
@@ -2126,6 +2191,27 @@ class CameraWorker:
                             expected_tag_ids=tuple(sorted(scaled.world_tags.keys())),
                             tank_radius_m=0.60,
                         )
+                        self._last_cal_count = int(self._vision.calibration_count)
+                        if self._autoload_frozen_map and self._frozen_map_path is not None:
+                            loaded = load_frozen_map(self._frozen_map_path)
+                            if loaded is not None and loaded.frame_size_px in (None, (w, h)):
+                                self._vision.apply_frozen_map(loaded)
+                                self._world_map.set_frozen_static_map(loaded)
+                                self._last_cal_count = int(self._vision.calibration_count)
+                                servo_rms_d = loaded.servo_kinematics.rms_deg if loaded.servo_kinematics is not None else None
+                                self._map_scan_status = {
+                                    "state": "frozen",
+                                    "frame_count": loaded.frame_count,
+                                    "covisible_frames": len(loaded.co_visible_edges),
+                                    "seen_tag_ids": list(loaded.mapped_ids),
+                                    "co_visible_edges": [list(e) for e in loaded.co_visible_edges],
+                                    "isolated_registered_ids": list(loaded.isolated_registered_ids),
+                                    "loaded_from_disk": True,
+                                    "saved_path": self._frozen_map_path.name,
+                                    "rms_px": loaded.rms_px,
+                                    "servo_rms_deg": servo_rms_d,
+                                    "error": None,
+                                }
                     tag_corners: dict[int, np.ndarray] = {}
                     if ids is not None:
                         seen_tags: set[int] = set()
@@ -2149,6 +2235,7 @@ class CameraWorker:
 
                     if req_reset_builder and self._map_builder is not None:
                         self._map_builder.reset()
+                        self._bucket_last_added.clear()
                     if req_unfreeze:
                         self._vision.unfreeze_map()
                         self._world_map.unfreeze_static_map()
@@ -2157,6 +2244,7 @@ class CameraWorker:
                             self._map_scan_status = {
                                 **self._map_scan_status,
                                 "state": "idle",
+                                "loaded_from_disk": False,
                                 "rms_px": None,
                                 "servo_rms_deg": None,
                                 "error": None,
@@ -2177,23 +2265,32 @@ class CameraWorker:
                         and servo_pan_pre is not None
                         and servo_tilt_pre is not None
                         and visible_anchor_ids
-                        and (bool(track_snap_pre.get("scan_once_enabled")) or bool(track_snap_pre.get("patrol_enabled")))
                     ):
-                        self._map_builder.add_frame(
-                            ScanFrame(
-                                pan_deg=servo_pan_pre,
-                                tilt_deg=servo_tilt_pre,
-                                tag_corners=tag_corners,
-                                target_px=target_px,
-                                timestamp_s=t0,
-                            )
+                        is_sweeping = bool(track_snap_pre.get("scan_once_enabled")) or bool(track_snap_pre.get("patrol_enabled"))
+                        bucket_key = (
+                            round(servo_pan_pre / 3.0),
+                            round(servo_tilt_pre / 3.0),
+                            tuple(visible_anchor_ids),
                         )
-                        prog = self._map_builder.progress()
-                        self._map_scan_status = {
-                            **self._map_scan_status,
-                            "state": "scanning" if track_snap_pre.get("scan_once_enabled") else "collecting",
-                            **prog,
-                        }
+                        last_b_t, last_b_cnt = self._bucket_last_added.get(bucket_key, (-1e9, 0))
+                        should_add = is_sweeping or ((t0 - last_b_t) >= 0.45 and last_b_cnt < 5)
+                        if should_add:
+                            if self._map_builder.add_frame(
+                                ScanFrame(
+                                    pan_deg=servo_pan_pre,
+                                    tilt_deg=servo_tilt_pre,
+                                    tag_corners=tag_corners,
+                                    target_px=target_px,
+                                    timestamp_s=t0,
+                                )
+                            ):
+                                self._bucket_last_added[bucket_key] = (t0, last_b_cnt + 1)
+                                prog = self._map_builder.progress()
+                                self._map_scan_status = {
+                                    **self._map_scan_status,
+                                    "state": "scanning" if track_snap_pre.get("scan_once_enabled") else "collecting",
+                                    **prog,
+                                }
 
                     scan_seq_now = int(track_snap_pre.get("scan_completed_seq", 0))
                     scan_just_completed = scan_seq_now > self._last_scan_completed_seq
@@ -2262,11 +2359,18 @@ class CameraWorker:
                         target_conf=target_conf,
                         projection_valid=projection_valid,
                     )
+                    wm_target = world_map_snap.get("target")
+                    if projection_valid and target_pose is not None:
+                        publish_target = target_pose
+                    elif self._vision._map_frozen and isinstance(wm_target, dict):
+                        publish_target = {"x_m": float(wm_target["x_m"]), "y_m": float(wm_target["y_m"])}
+                    else:
+                        publish_target = None
                     if cal_info["calibrated"]:
                         self._publisher.publish(
                             t0,
                             boat_pose if projection_valid else None,
-                            target_pose if projection_valid else None,
+                            publish_target,
                         )
 
                     with self._lock:
@@ -2333,11 +2437,17 @@ class CameraWorker:
                             cv2.circle(vis, (tx, ty), 7, (0, 235, 255), 2, cv2.LINE_AA)
 
                     tag_labels = [ROLE_LABELS.get(tid, f"ID:{tid}") for tid in detected_ids]
-                    cal_hud = (
-                        f"{'CAM LOCKED' if cal_info.get('locked') else 'CAM'}@({cam_pose['x_m']:+.2f},{cam_pose['y_m']:+.2f},{cam_pose['z_m']:+.2f})m rms={cal_info['reproj_px']}px"
-                        if cal_info["calibrated"] and cam_pose is not None
-                        else "NO FLOOR TAGS 1..4 - MOVE CAMERA"
-                    )
+                    if cal_info["calibrated"] and cam_pose is not None:
+                        if cal_info.get("map_frozen"):
+                            cam_prefix = f"FROZEN[{cal_info.get('update_mode', 'svd')}]"
+                        elif cal_info.get("locked"):
+                            cam_prefix = "CAM LOCKED"
+                        else:
+                            cam_prefix = "CAM"
+                        rms_txt = f" rms={cal_info['reproj_px']}px" if cal_info.get("reproj_px") is not None else ""
+                        cal_hud = f"{cam_prefix}@({cam_pose['x_m']:+.2f},{cam_pose['y_m']:+.2f},{cam_pose['z_m']:+.2f})m{rms_txt}"
+                    else:
+                        cal_hud = "NO FLOOR TAGS 1..4 - MOVE CAMERA"
                     pose_hud = (
                         f"Boat ({boat_pose['x_m']:+.2f},{boat_pose['y_m']:+.2f})m {boat_pose['yaw_deg']:+.0f}deg"
                         if boat_pose is not None
@@ -2348,14 +2458,19 @@ class CameraWorker:
                     wm_boat = world_map_snap.get("boat")
                     wm_target = world_map_snap.get("target")
                     boat_tag_txt = "LIVE" if (wm_boat and wm_boat.get("observed")) else ("PRED" if wm_boat else "--")
-                    tgt_tag_txt = "LIVE" if (wm_target and wm_target.get("observed")) else ("PRED" if wm_target else "--")
+                    tgt_tag_txt = "LIVE" if (wm_target and wm_target.get("observed")) else ("FROZEN" if (wm_target and cal_info.get("map_frozen")) else ("PRED" if wm_target else "--"))
                     hud_lines = [
                         f"CAM #{active_camera} | {model_badge} | {fps_smooth:.1f} FPS",
                         f"AprilTag 25h9: {tag_labels if tag_labels else 'none'} | {det_label}: {len(detections)}",
                         f"{cal_hud} | {pose_hud}",
                         f"MAP {len(world_map_snap.get('mapped_anchors', []))}/4 ({world_map_snap.get('coverage_pct', 0)}%) | Boat:{boat_tag_txt} Victim:{tgt_tag_txt}",
                     ]
-                    if track_snap.get("patrol_enabled"):
+                    if track_snap.get("scan_once_enabled"):
+                        hud_lines.append(
+                            f"SCAN_ONCE {track_snap.get('scan_once_progress', '0/7')} [{track_snap.get('patrol_sector', '')}] "
+                            f"Pan={track_snap['pan_deg']}deg Tilt={track_snap['tilt_deg']}deg"
+                        )
+                    elif track_snap.get("patrol_enabled"):
                         hud_lines.append(
                             f"PATROL [{track_snap.get('patrol_sector', '')}] "
                             f"Pan={track_snap['pan_deg']}deg Tilt={track_snap['tilt_deg']}deg"
@@ -2592,6 +2707,8 @@ def main() -> None:
     parser.add_argument("--scan-once", action="store_true", help="Run one initial E/W/S/N Pose-Graph scan, freeze static map, then track Boat ID #0")
     parser.add_argument("--fixed-tag-mm", type=float, default=None, help="Physical side length (mm) of fixed floor tags 1..4")
     parser.add_argument("--boat-tag-mm", type=float, default=None, help="Physical side length (mm) of boat tag #0")
+    parser.add_argument("--frozen-map", type=Path, default=None, help="Path to persist/autoload FrozenStaticMap JSON (default: vision/frozen_map.local.json)")
+    parser.add_argument("--no-autoload-frozen-map", action="store_true", help="Do not auto-apply saved frozen_map.local.json on startup")
     parser.add_argument("--api-url", default=None, help="optional bridge /api/vision URL (auto-probed if omitted)")
     parser.add_argument(
         "--sessions-dir",
@@ -2615,6 +2732,8 @@ def main() -> None:
         scan_once=args.scan_once,
         fixed_tag_mm=args.fixed_tag_mm,
         boat_tag_mm=args.boat_tag_mm,
+        frozen_map_path=args.frozen_map,
+        autoload_frozen_map=not args.no_autoload_frozen_map,
         sessions_dir=args.sessions_dir,
         rotate_deg=args.rotate,
     )

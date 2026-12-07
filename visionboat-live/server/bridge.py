@@ -25,12 +25,12 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 if __package__:
-    from .autopilot import MarineAutopilot
+    from .autopilot import MarineAutopilot, estimate_drag_tau_from_history
     from .dataset_logger import StateDatasetLogger
     from .pantilt_bridge import PiBridge
     from .telemetry import CsvAttachment, DriveTelemetry, monotonic_ms
 else:
-    from autopilot import MarineAutopilot
+    from autopilot import MarineAutopilot, estimate_drag_tau_from_history
     from dataset_logger import StateDatasetLogger
     from pantilt_bridge import PiBridge
     from telemetry import CsvAttachment, DriveTelemetry, monotonic_ms
@@ -757,6 +757,10 @@ class Application:
                 return 200, self.telemetry.csv(path.removeprefix('/api/').removesuffix('.csv'))
         if method == 'GET' and path == '/api/autopilot/status':
             return 200, self.autopilot.snapshot()
+        if method == 'GET' and path == '/api/autopilot/identify_drag':
+            with self.telemetry.lock:
+                rows = list(self.telemetry.states)
+            return 200, estimate_drag_tau_from_history(rows)
         if method == 'POST' and path == '/api/autopilot/start':
             return 200, self.autopilot.start(payload or {})
         if method == 'POST' and path == '/api/autopilot/stop':

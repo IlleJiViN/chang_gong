@@ -51,6 +51,7 @@ class AutopilotConfig:
     reverse_decel_mps2: float = 0.65
     direction_change_delay_ms: float = 500.0
     arrive_max_speed_mps: float = 0.05
+    arrive_hold_ms: float = 350.0
     max_vision_age_ms: float = 800.0
     max_pos_sigma_m: float = 0.08
 
@@ -70,6 +71,7 @@ class GuidanceState:
     neutral_since_ms: float | None = None
     last_throttle_dir: int = 0
     brake_until_ms: float | None = None
+    arrived_since_ms: float | None = None
 
 
 def _advance_neutral(prev_state: GuidanceState, throttle_pct: int, now_ms: float) -> tuple[float | None, int]:
@@ -190,6 +192,35 @@ def compute_marine_guidance(
     if dist <= cfg.stop_dist_m:
         neutral_since, last_dir = _advance_neutral(prev_state, 0, now_ms)
         if not has_explicit_vel or v_close <= cfg.arrive_max_speed_mps:
+            if has_explicit_vel and cfg.arrive_hold_ms > 0.0:
+                since = prev_state.arrived_since_ms if prev_state.arrived_since_ms is not None else now_ms
+                held_ms = max(0.0, now_ms - since)
+                if held_ms < cfg.arrive_hold_ms:
+                    return {
+                        "throttle_pct": 0,
+                        "rudder_deg": 0,
+                        "phase": "DECEL_COAST",
+                        "distance_m": round(dist, 4),
+                        "remaining_dist_m": round(max(0.0, d_rem), 4),
+                        "closing_speed_mps": round(v_close, 3),
+                        "coast_dist_m": round(d_coast, 3),
+                        "heading_err_deg": 0.0,
+                        "desired_yaw_deg": round(byaw, 1),
+                        "duty_ratio": 0.0,
+                        "should_disengage": False,
+                        "reason": f"정지 안정화 확인 중 ({int(round(held_ms))}/{int(round(cfg.arrive_hold_ms))}ms)",
+                        "next_state": GuidanceState(
+                            phase="DECEL_COAST",
+                            prev_yaw_deg=byaw,
+                            prev_yaw_ms=now_ms,
+                            prev_x=bx,
+                            prev_y=by,
+                            prev_pos_ms=now_ms,
+                            neutral_since_ms=neutral_since,
+                            last_throttle_dir=last_dir,
+                            arrived_since_ms=since,
+                        ),
+                    }
             return {
                 "throttle_pct": 0,
                 "rudder_deg": 0,
@@ -212,6 +243,7 @@ def compute_marine_guidance(
                     prev_pos_ms=now_ms,
                     neutral_since_ms=neutral_since,
                     last_throttle_dir=last_dir,
+                    arrived_since_ms=prev_state.arrived_since_ms if prev_state.arrived_since_ms is not None else now_ms,
                 ),
             }
         return {
@@ -524,6 +556,8 @@ class MarineAutopilot:
                 "active": self._active,
                 "phase": out["phase"] if out else self._guidance_state.phase,
                 "stop_dist_m": self._config.stop_dist_m,
+                "drag_tau_s": self._config.drag_tau_s,
+                "arrive_hold_ms": self._config.arrive_hold_ms,
                 "cruise_forward_pct": self._config.cruise_forward_pct,
                 "seq": self._seq,
                 "last_output": out,
@@ -569,6 +603,8 @@ class MarineAutopilot:
             reverse_supported=rev_sup,
             min_reverse_pct=min_rev,
             direction_change_delay_ms=delay_ms + 30.0,
+            drag_tau_s=_clamp(float(overrides.get("drag_tau_s", 0.55)), 0.15, 2.5),
+            arrive_hold_ms=_clamp(float(overrides.get("arrive_hold_ms", 350.0)), 0.0, 2000.0),
         )
 
         _arm_code, arm_body = self.app.boat_request("POST", "arm", {})
@@ -707,3 +743,73 @@ class MarineAutopilot:
                 self.app.boat_request("POST", "stop", {})
             except Exception:
                 pass
+
+
+def estimate_drag_tau_from_history(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Identify boat hydrodynamic drag time constant tau (s) from coasting (throttle==0) telemetry segments."""
+    segments: list[list[tuple[float, float]]] = []
+    cur: list[tuple[float, float]] = []
+    for row in rows:
+        t_ms = row.get("t_ms")
+        spd = row.get("speed_mps")
+        thr = row.get("throttle_pct")
+        src = row.get("source")
+        valid = (
+            isinstance(t_ms, (int, float))
+            and isinstance(spd, (int, float))
+            and math.isfinite(float(t_ms))
+            and math.isfinite(float(spd))
+            and float(spd) >= 0.04
+            and (thr is None or int(thr) == 0)
+            and src in ("camera", "fused")
+        )
+        if not valid:
+            if len(cur) >= 4:
+                segments.append(cur)
+            cur = []
+            continue
+        t_f, s_f = float(t_ms), float(spd)
+        if cur and (t_f - cur[-1][0] <= 0.0 or t_f - cur[-1][0] > 400.0):
+            if len(cur) >= 4:
+                segments.append(cur)
+            cur = [(t_f, s_f)]
+        else:
+            cur.append((t_f, s_f))
+    if len(cur) >= 4:
+        segments.append(cur)
+
+    xs: list[float] = []
+    ys: list[float] = []
+    used_segs = 0
+    for seg in segments:
+        t0, v0 = seg[0]
+        dur_s = (seg[-1][0] - t0) / 1000.0
+        if v0 < 0.08 or dur_s < 0.25:
+            continue
+        used_segs += 1
+        for t_i, v_i in seg:
+            if v_i > 1e-4:
+                xs.append((t_i - t0) / 1000.0)
+                ys.append(math.log(v_i / v0))
+
+    if used_segs == 0 or len(xs) < 4:
+        return {"estimated_drag_tau_s": None, "r_squared": None, "segments_used": used_segs, "sample_count": len(xs)}
+
+    mean_x = sum(xs) / len(xs)
+    mean_y = sum(ys) / len(ys)
+    sxx = sum((x - mean_x) ** 2 for x in xs)
+    sxy = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    syy = sum((y - mean_y) ** 2 for y in ys)
+    if sxx <= 1e-9:
+        return {"estimated_drag_tau_s": None, "r_squared": None, "segments_used": used_segs, "sample_count": len(xs)}
+    slope = sxy / sxx
+    if slope >= -0.05:
+        return {"estimated_drag_tau_s": None, "r_squared": None, "segments_used": used_segs, "sample_count": len(xs)}
+    tau_s = _clamp(-1.0 / slope, 0.15, 2.5)
+    r2 = (sxy * sxy) / (sxx * syy) if syy > 1e-12 else None
+    return {
+        "estimated_drag_tau_s": round(tau_s, 3),
+        "r_squared": round(r2, 3) if r2 is not None else None,
+        "segments_used": used_segs,
+        "sample_count": len(xs),
+    }

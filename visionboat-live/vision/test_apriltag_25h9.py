@@ -1284,6 +1284,196 @@ class AprilTag25h9Test(unittest.TestCase):
         self.assertLess(snap["boat"]["x_m"], 0.50)
         self.assertEqual(snap["target"]["vx_mps"], 0.0)
 
+    def test_pose_graph_registers_isolated_never_covisible_tag_and_roundtrips_json(self):
+        from vision.boat_vision import BoatVision, default_cardinal_calibration
+        from vision.pose_graph import ScanFrame, StaticMapBuilder, load_frozen_map, save_frozen_map, tag_corners_from_pose
+
+        cal = default_cardinal_calibration(frame_size_px=(640, 480), fixed_tag_size_m=0.08, boat_tag_size_m=0.06)
+        gt_centers = {
+            1: (0.44, 0.00, math.radians(20.0)),
+            2: (-0.43, 0.04, math.radians(-45.0)),
+            3: (0.00, -0.42, math.radians(105.0)),
+            4: (0.02, 0.44, math.radians(-12.0)),
+        }
+        gt_tags = {
+            tid: tag_corners_from_pose(cx, cy, yaw, 0.08, -0.21)
+            for tid, (cx, cy, yaw) in gt_centers.items()
+        }
+        cam_pos = np.array([0.48, -0.32, 0.76], dtype=np.float64)
+
+        fwd0 = np.array([0.0, 0.0, -0.21]) - cam_pos
+        fwd0 /= np.linalg.norm(fwd0)
+        right0 = np.cross(fwd0, np.array([0.0, 0.0, 1.0]))
+        right0 /= np.linalg.norm(right0)
+        down0 = np.cross(fwd0, right0)
+        base_wfc = np.column_stack([right0, down0, fwd0])
+
+        def wfc_for_gimbal(pan_deg: float, tilt_deg: float) -> np.ndarray:
+            rz, _ = cv2.Rodrigues(np.array([0.0, 0.0, math.radians(pan_deg - 90.0)], dtype=np.float64))
+            rx, _ = cv2.Rodrigues(np.array([math.radians(tilt_deg - 90.0), 0.0, 0.0], dtype=np.float64))
+            return rz @ base_wfc @ rx
+
+        def proj_pts(pts3: np.ndarray, wfc: np.ndarray) -> np.ndarray:
+            r_c_w = wfc.T
+            t_c_w = -r_c_w @ cam_pos
+            rv, _ = cv2.Rodrigues(r_c_w)
+            out, _ = cv2.projectPoints(np.asarray(pts3, dtype=np.float64), rv, t_c_w, cal.camera_matrix, cal.dist_coeffs)
+            return out.reshape(-1, 2)
+
+        def look_at_gimbal(target_xyz: np.ndarray) -> tuple[float, float, np.ndarray]:
+            best = (90.0, 90.0, 999.0)
+            for pan_d in np.linspace(45.0, 135.0, 91):
+                for tilt_d in np.linspace(55.0, 125.0, 71):
+                    wfc = wfc_for_gimbal(float(pan_d), float(tilt_d))
+                    uv = proj_pts(target_xyz.reshape(1, 3), wfc).reshape(2)
+                    err = math.hypot(float(uv[0]) - 320.0, float(uv[1]) - 240.0)
+                    if err < best[2]:
+                        best = (float(pan_d), float(tilt_d), err)
+            return best[0], best[1], wfc_for_gimbal(best[0], best[1])
+
+        builder = StaticMapBuilder(
+            cal.camera_matrix,
+            cal.dist_coeffs,
+            fixed_tag_size_m=0.08,
+            water_z_m=0.0,
+            floor_z_m=-0.21,
+            expected_tag_ids=(1, 2, 3, 4),
+            tank_radius_m=0.60,
+        )
+
+        # Connect {1, 3, 4} via co-visible views, explicitly withholding Tag 2 from every multi-tag view
+        for pan_d, tilt_d in [
+            (72.0, 82.0), (76.0, 90.0), (80.0, 98.0), (86.0, 84.0),
+            (90.0, 90.0), (94.0, 96.0), (100.0, 82.0), (104.0, 90.0),
+            (108.0, 98.0), (90.0, 78.0), (90.0, 102.0),
+        ]:
+            wfc = wfc_for_gimbal(pan_d, tilt_d)
+            seen = {}
+            for tid in (1, 3, 4):
+                uv = proj_pts(gt_tags[tid], wfc)
+                if np.all((uv[:, 0] >= 5) & (uv[:, 0] <= 635) & (uv[:, 1] >= 5) & (uv[:, 1] <= 475)):
+                    seen[tid] = uv
+            if seen:
+                builder.add_frame(ScanFrame(pan_deg=pan_d, tilt_deg=tilt_d, tag_corners=seen, target_px=None))
+
+        # Feed 3 views where ONLY isolated Tag 2 is observed (never co-visible with 1, 3, or 4)
+        p2, t2, _ = look_at_gimbal(gt_tags[2].mean(axis=0))
+        for dp, dt in ((0.0, 0.0), (-2.0, 1.5), (2.0, -1.5)):
+            wfc = wfc_for_gimbal(p2 + dp, t2 + dt)
+            uv2 = proj_pts(gt_tags[2], wfc)
+            self.assertTrue(np.all((uv2[:, 0] >= 5) & (uv2[:, 0] <= 635) & (uv2[:, 1] >= 5) & (uv2[:, 1] <= 475)))
+            builder.add_frame(ScanFrame(pan_deg=p2 + dp, tilt_deg=t2 + dt, tag_corners={2: uv2}, target_px=None))
+
+        frozen = builder.build()
+        self.assertIsNotNone(frozen)
+        assert frozen is not None
+        from dataclasses import replace
+
+        frozen = replace(frozen, frame_size_px=(640, 480))
+        self.assertIn(2, frozen.isolated_registered_ids)
+        self.assertEqual(sorted(frozen.mapped_ids), [1, 2, 3, 4])
+        self.assertEqual(frozen.frame_size_px, (640, 480))
+        rx1, ry1 = frozen.tag_centers_xy[1]
+        rx2, ry2 = frozen.tag_centers_xy[2]
+        gx1, gy1, _ = gt_centers[1]
+        gx2, gy2, _ = gt_centers[2]
+        self.assertLess(frozen.rms_px, 1.5)
+        self.assertLess(abs(math.hypot(rx2 - rx1, ry2 - ry1) - math.hypot(gx2 - gx1, gy2 - gy1)), 0.01)
+        self.assertLess(math.hypot(rx2 - gx2, ry2 - gy2), 0.04)
+
+        # Round-trip JSON persistence
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = Path(tmpdir) / "frozen_map.local.json"
+            save_frozen_map(out_path, frozen)
+            reloaded = load_frozen_map(out_path)
+            self.assertIsNotNone(reloaded)
+            assert reloaded is not None
+            self.assertEqual(sorted(reloaded.mapped_ids), [1, 2, 3, 4])
+            self.assertEqual(reloaded.isolated_registered_ids, frozen.isolated_registered_ids)
+            self.assertEqual(reloaded.frame_size_px, (640, 480))
+            self.assertAlmostEqual(float(np.linalg.norm(reloaded.mount_center - frozen.mount_center)), 0.0, delta=1e-6)
+            for tid in (1, 2, 3, 4):
+                self.assertAlmostEqual(reloaded.tag_centers_xy[tid][0], frozen.tag_centers_xy[tid][0], delta=1e-6)
+                self.assertAlmostEqual(reloaded.tag_centers_xy[tid][1], frozen.tag_centers_xy[tid][1], delta=1e-6)
+            self.assertIsNotNone(reloaded.servo_kinematics)
+            assert reloaded.servo_kinematics is not None and frozen.servo_kinematics is not None
+            err = BoatVision._rotation_angle_deg(
+                reloaded.servo_kinematics.predict_wfc(p2, t2),
+                frozen.servo_kinematics.predict_wfc(p2, t2),
+            )
+            self.assertLess(err, 1e-4)
+
+    def test_intrinsics_only_calibration_and_autoload(self):
+        import subprocess
+        import sys
+        from vision.camera_stream import _load_base_calibration
+
+        cols, rows = 6, 4
+        sq_px = 48
+        board_w = (cols + 3) * sq_px
+        board_h = (rows + 3) * sq_px
+        board = np.full((board_h, board_w), 255, dtype=np.uint8)
+        for r in range(rows + 1):
+            for c in range(cols + 1):
+                if (r + c) % 2 == 0:
+                    y0, y1 = (r + 1) * sq_px, (r + 2) * sq_px
+                    x0, x1 = (c + 1) * sq_px, (c + 2) * sq_px
+                    board[y0:y1, x0:x1] = 0
+
+        k_gt = np.array([[620.0, 0.0, 320.0], [0.0, 620.0, 240.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        src_quad = np.array([[0, 0], [board_w, 0], [board_w, board_h], [0, board_h]], dtype=np.float32)
+        board_m = np.array(
+            [[0, 0, 0], [board_w * 0.0008, 0, 0], [board_w * 0.0008, board_h * 0.0008, 0], [0, board_h * 0.0008, 0]],
+            dtype=np.float64,
+        )
+        poses = [
+            ((0.05, -0.04, 0.08), (-0.18, -0.14, 0.65)),
+            ((-0.25, 0.10, -0.05), (-0.14, -0.12, 0.68)),
+            ((0.28, -0.12, 0.12), (-0.16, -0.16, 0.62)),
+            ((-0.10, -0.26, -0.18), (-0.20, -0.10, 0.70)),
+            ((0.18, 0.24, 0.22), (-0.12, -0.18, 0.64)),
+            ((-0.22, -0.18, 0.28), (-0.22, -0.14, 0.66)),
+            ((0.30, 0.05, -0.22), (-0.15, -0.15, 0.72)),
+            ((-0.05, 0.28, 0.02), (-0.18, -0.12, 0.60)),
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            img_paths: list[str] = []
+            for idx, (rv, tv) in enumerate(poses):
+                rv_v = np.array(rv, dtype=np.float64)
+                tv_v = np.array(tv, dtype=np.float64)
+                dst_quad, _ = cv2.projectPoints(board_m, rv_v, tv_v, k_gt, np.zeros(5))
+                H = cv2.getPerspectiveTransform(src_quad, dst_quad.reshape(4, 2).astype(np.float32))
+                warped = cv2.warpPerspective(board, H, (640, 480), borderValue=200)
+                p = tmp / f"cb_{idx}.png"
+                cv2.imwrite(str(p), warped)
+                img_paths.append(str(p))
+
+            out_json = tmp / "intrinsics.local.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve().parent / "boat_calibrate.py"),
+                    "--intrinsics-only",
+                    "--overwrite",
+                    "--cols", str(cols),
+                    "--rows", str(rows),
+                    "--square-m", "0.025",
+                    "--output", str(out_json),
+                    *img_paths,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"boat_calibrate failed: {proc.stderr}\n{proc.stdout}")
+            self.assertTrue(out_json.exists())
+
+            loaded = _load_base_calibration(None, intrinsics_path=out_json)
+            self.assertEqual(loaded.frame_size_px, (640, 480))
+            self.assertAlmostEqual(float(loaded.camera_matrix[0, 0]), 620.0, delta=25.0)
+            self.assertAlmostEqual(float(loaded.camera_matrix[1, 1]), 620.0, delta=25.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -111,6 +111,9 @@ type MapScanInfo = {
   covisible_frames: number;
   seen_tag_ids: number[];
   co_visible_edges: [number, number][];
+  isolated_registered_ids?: number[];
+  loaded_from_disk?: boolean;
+  saved_path?: string | null;
   rms_px: number | null;
   servo_rms_deg: number | null;
   error: string | null;
@@ -786,7 +789,7 @@ export function CameraYoloPanel({ compact = false }: { compact?: boolean } = {})
         </button>
       </div>
 
-      {(cal?.frozen_rms_px != null || cal?.servo_model_ready || mapScan?.error) && (
+      {(cal?.frozen_rms_px != null || cal?.servo_model_ready || mapScan?.error || cal?.learned_anchor_xy) && (
         <div className="font-mono text-[11px] text-slate-600 space-y-0.5">
           {cal?.frozen_rms_px != null && (
             <p>
@@ -798,6 +801,15 @@ export function CameraYoloPanel({ compact = false }: { compact?: boolean } = {})
                   : '미보정'}
               </strong>
               {cal.update_mode ? ` · 모드 ${cal.update_mode}` : ''}
+              {(mapScan?.loaded_from_disk || mapScan?.saved_path) ? ' · 디스크 저장됨' : ''}
+            </p>
+          )}
+          {cal?.map_frozen && cal?.learned_anchor_xy && Object.keys(cal.learned_anchor_xy).length > 0 && (
+            <p className="text-[10px] text-slate-500">
+              동결 좌표:{' '}
+              {Object.entries(cal.learned_anchor_xy)
+                .map(([tid, xy]) => `#${tid}(${xy[0].toFixed(2)},${xy[1].toFixed(2)})`)
+                .join(' ')}
             </p>
           )}
           {mapScan?.error && <p className="font-sans font-semibold text-rose-700">{mapScan.error}</p>}

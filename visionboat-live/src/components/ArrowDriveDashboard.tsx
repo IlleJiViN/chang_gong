@@ -69,7 +69,15 @@ export function ArrowDriveDashboard({
     boat_pose?: { x_m: number; y_m: number; yaw_deg: number } | null;
     target_pose?: { x_m: number; y_m: number } | null;
     world_map?: {
-      boat?: { x_m: number; y_m: number; yaw_deg: number; vx_mps?: number; vy_mps?: number; pos_sigma_m?: number } | null;
+      boat?: {
+        x_m: number;
+        y_m: number;
+        yaw_deg: number;
+        vx_mps?: number;
+        vy_mps?: number;
+        observed?: boolean;
+        pos_sigma_m?: number;
+      } | null;
       target?: { x_m: number; y_m: number } | null;
     } | null;
   }>(true);
@@ -88,6 +96,8 @@ export function ArrowDriveDashboard({
     error?: string | null;
   } | null>(null);
   const [stopDistM, setStopDistM] = useState(0.24);
+  const [dragTauSec, setDragTauSec] = useState(DEFAULT_GUIDANCE_CONFIG.dragTauSec);
+  const [dragIdentifyNote, setDragIdentifyNote] = useState('');
   const [kpGain, setKpGain] = useState(DEFAULT_GUIDANCE_CONFIG.kp);
   const [kiGain, setKiGain] = useState(DEFAULT_GUIDANCE_CONFIG.ki);
   const [kdGain, setKdGain] = useState(DEFAULT_GUIDANCE_CONFIG.kd);
@@ -98,7 +108,15 @@ export function ArrowDriveDashboard({
   const lastCmdRef = useRef<{ throttlePct: number; rudderDeg: number } | null>(null);
   const telemetryRef = useRef<LiveTelemetry | null>(null);
   const camFallbackRef = useRef<{
-    boat: { x_m: number; y_m: number; yaw_deg: number } | null;
+    boat: {
+      x_m: number;
+      y_m: number;
+      yaw_deg: number;
+      vx_mps?: number | null;
+      vy_mps?: number | null;
+      pos_sigma_m?: number | null;
+      pose_source?: string | null;
+    } | null;
     target: { x_m: number; y_m: number } | null;
   }>({ boat: null, target: null });
   const guidanceStateRef = useRef<GuidanceState>(INITIAL_GUIDANCE_STATE);
@@ -169,12 +187,21 @@ export function ArrowDriveDashboard({
 
   useEffect(() => {
     const camJson = sharedCam.data;
-    const bp = camJson?.boat_pose ?? camJson?.world_map?.boat;
+    const wb = camJson?.world_map?.boat;
+    const bp = camJson?.boat_pose ?? wb;
     const tp = camJson?.target_pose ?? camJson?.world_map?.target;
     camFallbackRef.current = {
       boat:
         bp && Number.isFinite(bp.x_m) && Number.isFinite(bp.y_m) && Number.isFinite(bp.yaw_deg)
-          ? { x_m: bp.x_m, y_m: bp.y_m, yaw_deg: bp.yaw_deg }
+          ? {
+              x_m: bp.x_m,
+              y_m: bp.y_m,
+              yaw_deg: bp.yaw_deg,
+              vx_mps: typeof wb?.vx_mps === 'number' && Number.isFinite(wb.vx_mps) ? wb.vx_mps : null,
+              vy_mps: typeof wb?.vy_mps === 'number' && Number.isFinite(wb.vy_mps) ? wb.vy_mps : null,
+              pos_sigma_m: typeof wb?.pos_sigma_m === 'number' && Number.isFinite(wb.pos_sigma_m) ? wb.pos_sigma_m : null,
+              pose_source: wb ? (wb.observed === false ? 'imu_fallback' : 'camera') : 'camera',
+            }
           : null,
       target:
         tp && Number.isFinite(tp.x_m) && Number.isFinite(tp.y_m)
@@ -234,6 +261,8 @@ export function ArrowDriveDashboard({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             stop_dist_m: stopDistM,
+            drag_tau_s: dragTauSec,
+            arrive_hold_ms: 350,
             kp: kpGain,
             ki: kiGain,
             kd: kdGain,
@@ -246,7 +275,33 @@ export function ArrowDriveDashboard({
     } catch {
       // Surface status cleanly via polling/alerts
     }
-  }, [clearAllKeys, forwardPct, guidancePulseMode, kdGain, kiGain, kpGain, serverAutopilot?.active, stopDistM]);
+  }, [clearAllKeys, dragTauSec, forwardPct, guidancePulseMode, kdGain, kiGain, kpGain, serverAutopilot?.active, stopDistM]);
+
+  const identifyDragTau = useCallback(async () => {
+    try {
+      const res = await fetch('/api/autopilot/identify_drag', {
+        cache: 'no-store',
+        signal: AbortSignal.timeout(1000),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        estimated_drag_tau_s: number | null;
+        r_squared: number | null;
+        segments_used: number;
+      };
+      if (data.estimated_drag_tau_s != null && Number.isFinite(data.estimated_drag_tau_s)) {
+        const clampedTau = Math.max(0.15, Math.min(2.5, data.estimated_drag_tau_s));
+        setDragTauSec(clampedTau);
+        setDragIdentifyNote(
+          `추정 완료: τ=${clampedTau.toFixed(2)}s (R²=${data.r_squared?.toFixed(2) ?? '—'}, ${data.segments_used}구간)`,
+        );
+      } else {
+        setDragIdentifyNote('활주(스로틀 0% 감속) 주행 기록이 부족합니다. 직진 후 정지 1회 후 다시 눌러주세요.');
+      }
+    } catch {
+      setDragIdentifyNote('항력 동정 요청에 실패했습니다.');
+    }
+  }, []);
 
   const toggleAutoLaunch = useCallback(() => {
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
@@ -420,6 +475,8 @@ export function ArrowDriveDashboard({
         guidanceStateRef.current,
         {
           stopDistM,
+          dragTauSec,
+          arriveHoldMs: 350,
           kp: kpGain,
           ki: kiGain,
           kd: kdGain,
@@ -447,7 +504,7 @@ export function ArrowDriveDashboard({
     runStep();
     const timerId = setInterval(runStep, 50);
     return () => clearInterval(timerId);
-  }, [autoDriving, boat.armed, boat.status, boat.apply, forwardPct, stopDistM, kpGain, kiGain, kdGain, guidancePulseMode]);
+  }, [autoDriving, boat.armed, boat.status, boat.apply, dragTauSec, forwardPct, stopDistM, kpGain, kiGain, kdGain, guidancePulseMode]);
 
   useEffect(() => {
     const isTextField = (target: EventTarget | null) => {
@@ -873,7 +930,7 @@ export function ArrowDriveDashboard({
         </p>
       </div>
 
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
         <label className="block">
           <span className="text-slate-600 font-medium">안전 정지거리 (선체 포함 m)</span>
           <input
@@ -883,6 +940,18 @@ export function ArrowDriveDashboard({
             max={0.45}
             value={stopDistM}
             onChange={(e) => setStopDistM(Math.max(0.08, Math.min(0.45, Number(e.target.value) || 0.24)))}
+            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono"
+          />
+        </label>
+        <label className="block">
+          <span className="text-slate-600 font-medium">항력 시정수 τ (s)</span>
+          <input
+            type="number"
+            step={0.05}
+            min={0.15}
+            max={2.5}
+            value={dragTauSec}
+            onChange={(e) => setDragTauSec(Math.max(0.15, Math.min(2.5, Number(e.target.value) || 0.55)))}
             className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono"
           />
         </label>
@@ -922,6 +991,17 @@ export function ArrowDriveDashboard({
             className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono"
           />
         </label>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <button
+          type="button"
+          onClick={() => void identifyDragTau()}
+          className="rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1 font-semibold text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+        >
+          실측 항력 동정 (τ)
+        </button>
+        {dragIdentifyNote && <span className="text-[11px] font-mono text-slate-600">{dragIdentifyNote}</span>}
       </div>
 
       <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
