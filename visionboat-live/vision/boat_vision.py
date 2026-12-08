@@ -1030,9 +1030,22 @@ class BoatVision:
         heading = tag_in_world @ self.boat_forward
         if not np.isfinite(boat_world).all() or np.linalg.norm(heading[:2]) < 1e-6:
             return None
+        bx, by = float(boat_world[0]), float(boat_world[1])
+        if cal.tank_bounds_xy_m is not None:
+            xmin, ymin, xmax, ymax = cal.tank_bounds_xy_m
+            bound_r = max(0.30, min(abs(xmin), abs(ymin), abs(xmax), abs(ymax)))
+            pool_r = 0.60 if 0.60 <= bound_r <= 0.72 else bound_r
+            clamp_r = max(0.10, pool_r - 0.02)
+            reject_r = pool_r + 0.30
+            r_boat = math.hypot(bx, by)
+            if r_boat > reject_r:
+                return None
+            if r_boat > pool_r and r_boat > 1e-12:
+                scale = clamp_r / r_boat
+                bx *= scale
+                by *= scale
         yaw = math.degrees(math.atan2(heading[1], heading[0]))
-        return _LocatedBoat(world_from_camera, camera_center, float(boat_world[0]), float(boat_world[1]),
-                            (yaw + 180) % 360 - 180)
+        return _LocatedBoat(world_from_camera, camera_center, bx, by, (yaw + 180) % 360 - 180)
 
     def _estimate_target(self, boat, target_pixel_xy):
         xy = self.project_to_plane((boat.world_from_camera, boat.camera_center), target_pixel_xy,

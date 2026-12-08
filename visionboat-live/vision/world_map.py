@@ -205,10 +205,26 @@ class GlobalWorldMap:
         is_static: bool = False,
         drag_tau_s: float = 0.55,
     ) -> _EntityState | None:
+        wild_obs_outlier = False
         if obs is not None and self._is_valid_obs(obs, require_yaw=has_yaw):
+            ox_raw = float(obs["x_m"])
+            oy_raw = float(obs["y_m"])
+            if math.hypot(ox_raw, oy_raw) > self._tank_radius_m + 0.30:
+                wild_obs_outlier = True
+
+        if obs is not None and not wild_obs_outlier and self._is_valid_obs(obs, require_yaw=has_yaw):
             ox = float(obs["x_m"])
             oy = float(obs["y_m"])
             oyaw = _wrap_deg(float(obs["yaw_deg"])) if has_yaw else 0.0
+            r_obs = math.hypot(ox, oy)
+            clamped_wall = False
+            wall_nx = wall_ny = 0.0
+            if r_obs > self._tank_radius_m and r_obs > 1e-12:
+                wall_nx, wall_ny = ox / r_obs, oy / r_obs
+                inner_r = max(0.10, self._tank_radius_m - 0.02)
+                ox = wall_nx * inner_r
+                oy = wall_ny * inner_r
+                clamped_wall = True
             if state is None:
                 return _EntityState(
                     x_m=ox,
@@ -314,6 +330,16 @@ class GlobalWorldMap:
                         yaw_accel = max(-360.0, min(360.0, yaw_accel))
                         if abs(yaw_accel) < 3.0:
                             yaw_accel = 0.0
+
+            if clamped_wall:
+                v_rad = vx * wall_nx + vy * wall_ny
+                if v_rad > 0.0:
+                    vx -= v_rad * wall_nx
+                    vy -= v_rad * wall_ny
+                a_rad = ax * wall_nx + ay * wall_ny
+                if a_rad > 0.0:
+                    ax -= a_rad * wall_nx
+                    ay -= a_rad * wall_ny
 
             return _EntityState(
                 x_m=disp_x,

@@ -85,6 +85,8 @@ class PoseFusion:
     fallback_accel_deadband_mps2 = 0.15
     fallback_max_accel_mps2 = 2.5
     fallback_bound_radius_m = 0.60
+    wall_clamp_radius_m = 0.58
+    hard_reject_radius_m = 0.90
     max_target_speed_mps = 0.8
     max_target_accel_mps2 = 0.6
 
@@ -251,6 +253,20 @@ class PoseFusion:
         return sum((right[0] - left[0]) * (left[1] + right[1]) / 2000
                    for left, right in zip(points, points[1:]))
 
+    def _sanitize_pool_point(self, pt):
+        if pt is None:
+            return None, False
+        r = math.hypot(pt['x_m'], pt['y_m'])
+        if r > self.hard_reject_radius_m:
+            return None, True
+        if r > self.fallback_bound_radius_m and r > 1e-12:
+            s = self.wall_clamp_radius_m / r
+            clamped = dict(pt)
+            clamped['x_m'] = pt['x_m'] * s
+            clamped['y_m'] = pt['y_m'] * s
+            return clamped, False
+        return pt, False
+
     def observe_vision(self, boat, target, capture_ms, received_ms):
         if (not _finite(capture_ms) or not _finite(received_ms)
                 or not 0 <= capture_ms <= received_ms):
@@ -265,12 +281,18 @@ class PoseFusion:
                 capture_ms <= self._last_capture_ms or received_ms < self._last_receive_ms
             ):
                 return False
+            boat, boat_rejected = self._sanitize_pool_point(boat)
+            target, target_rejected = self._sanitize_pool_point(target)
             self._last_capture_ms = capture_ms
             self._last_receive_ms = received_ms
-            self._raw_pose = boat
-            self._target = target
-            if target is not None and self._target_hold_ms > 0:
-                self._update_target_state(target, capture_ms)
+            if not boat_rejected:
+                self._raw_pose = boat
+            if not target_rejected:
+                self._target = target
+                if target is not None and self._target_hold_ms > 0:
+                    self._update_target_state(target, capture_ms)
+            if boat_rejected:
+                return True
             if boat is None or received_ms - capture_ms >= self.max_pose_age_ms:
                 self._pose = None
                 self._pos_error = self._yaw_error = None
@@ -395,8 +417,19 @@ class PoseFusion:
                 if abs(yaw_accel) < 2.0:
                     yaw_accel = 0.0
         yaw = raw_yaw if yaw_pred is None else _wrap(yaw_pred + self.heading_gain * self._yaw_error)
-        self._pose = _Pose(capture_ms, raw_x, raw_y, x_pred + self.position_gain * dx,
-                           y_pred + self.position_gain * dy, yaw, velocity, raw_yaw,
+        nx_pos = x_pred + self.position_gain * dx
+        ny_pos = y_pred + self.position_gain * dy
+        r_pos = math.hypot(nx_pos, ny_pos)
+        if r_pos > self.fallback_bound_radius_m and r_pos > 1e-12:
+            ux, uy = nx_pos / r_pos, ny_pos / r_pos
+            nx_pos = ux * self.wall_clamp_radius_m
+            ny_pos = uy * self.wall_clamp_radius_m
+            if velocity is not None:
+                v_rad = velocity[0] * ux + velocity[1] * uy
+                if v_rad > 0.0:
+                    velocity = (velocity[0] - v_rad * ux, velocity[1] - v_rad * uy)
+        self._pose = _Pose(capture_ms, raw_x, raw_y, nx_pos,
+                           ny_pos, yaw, velocity, raw_yaw,
                            yaw_rate, yaw_pred is not None, accel, yaw_accel)
         vx_f, vy_f = self._pose.velocity or (0.0, 0.0)
         ax_f, ay_f = self._pose.accel or (0.0, 0.0)

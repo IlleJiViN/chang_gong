@@ -1663,6 +1663,47 @@ class AprilTag25h9Test(unittest.TestCase):
         self.assertIn((3, 4), expanded.co_visible_edges)
         self.assertLess(math.hypot(expanded.tag_centers_xy[4][0] - 0.0, expanded.tag_centers_xy[4][1] - 0.42), 0.025)
 
+    def test_boat_outside_pool_is_clamped_inward_and_wild_outlier_rejected(self):
+        from vision.boat_vision import BoatVision, default_cardinal_calibration
+        from vision.world_map import GlobalWorldMap
+
+        cal = default_cardinal_calibration(frame_size_px=(640, 480), fixed_tag_size_m=0.08, boat_tag_size_m=0.06)
+        vision = BoatVision(cal, recalibrate_interval_s=0.25, static_mount=True)
+        cam_pos = np.array([0.0, -0.85, 1.35], dtype=np.float64)
+        rv, tv = _camera_look_at(cam_pos, (0.35, 0.0, -0.05))
+        half_b = cal.boat_tag_size_m / 2
+
+        def project_boat(bx: float, by: float) -> dict[int, np.ndarray]:
+            pts_b = np.array([
+                [bx - half_b, by + half_b, 0.0],
+                [bx + half_b, by + half_b, 0.0],
+                [bx + half_b, by - half_b, 0.0],
+                [bx - half_b, by - half_b, 0.0],
+            ])
+            obs = {
+                tid: cv2.projectPoints(pts, rv, tv, cal.camera_matrix, cal.dist_coeffs)[0].reshape(4, 2)
+                for tid, pts in cal.world_tags.items()
+                if tid in (1, 3, 4)
+            }
+            obs[0] = cv2.projectPoints(pts_b, rv, tv, cal.camera_matrix, cal.dist_coeffs)[0].reshape(4, 2)
+            return obs
+
+        est_mild = vision.estimate_frame(project_boat(0.67, 0.0), now_s=1.0)
+        self.assertIsNotNone(est_mild["boat"])
+        self.assertAlmostEqual(est_mild["boat"]["x_m"], 0.58, delta=0.01)
+        self.assertAlmostEqual(est_mild["boat"]["y_m"], 0.0, delta=0.01)
+
+        est_wild = vision.estimate_frame(project_boat(1.20, 0.0), now_s=1.2)
+        self.assertIsNone(est_wild["boat"])
+
+        wmap = GlobalWorldMap(tank_radius_m=0.60, drag_tau_s=0.55)
+        snap_mild = wmap.update(0.0, visible_anchors=[1, 3, 4], boat_obs={"x_m": 0.66, "y_m": 0.0, "yaw_deg": 0.0}, target_obs=None)
+        self.assertIsNotNone(snap_mild["boat"])
+        self.assertAlmostEqual(snap_mild["boat"]["x_m"], 0.58, delta=1e-4)
+
+        snap_wild = wmap.update(0.2, visible_anchors=[1, 3, 4], boat_obs={"x_m": 1.25, "y_m": 0.0, "yaw_deg": 0.0}, target_obs=None)
+        self.assertLessEqual(snap_wild["boat"]["x_m"], 0.58 + 1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -156,6 +156,18 @@ class PoseFusionTests(unittest.TestCase):
         self.assertAlmostEqual(snap_later['target']['x_m'], 0.2525, delta=0.01)
         self.assertAlmostEqual(snap_later['target']['y_m'], -0.10, delta=0.01)
 
+    def test_live_boat_outside_pool_is_clamped_inward_and_wild_outlier_rejected(self):
+        fusion = PoseFusion(target_hold_ms=30000, kinematic_hold_ms=30000)
+        fusion.observe_vision(pose(0.68, 0.0, 0.0), {'x_m': 0.66, 'y_m': 0.0}, 1000, 1005)
+        snap = fusion.snapshot(1005)
+        self.assertAlmostEqual(snap['pose']['x_m'], 0.58, delta=1e-4)
+        self.assertAlmostEqual(snap['target']['x_m'], 0.58, delta=1e-4)
+
+        fusion.observe_vision(pose(1.25, 0.0, 0.0), {'x_m': 1.30, 'y_m': 0.0}, 1080, 1085)
+        snap2 = fusion.snapshot(1085)
+        self.assertAlmostEqual(snap2['pose']['x_m'], 0.58, delta=1e-4)
+        self.assertAlmostEqual(snap2['target']['x_m'], 0.58, delta=1e-4)
+
 
 if __name__ == '__main__':
     unittest.main()
