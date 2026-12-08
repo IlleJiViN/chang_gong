@@ -127,7 +127,7 @@ Pi와 노트북이 같은 네트워크 또는 Tailscale에 연결되어 있고 S
 
 ---
 
-## 4. 검증 및 데이터 분석 명령
+## 4. 검증 명령
 
 ```bash
 # 전체 코드 검증
@@ -138,9 +138,4 @@ npm run test:server
 npm run test:vision
 .venv/bin/python -m unittest discover -s vision -p "test_*.py" -v
 npm run build
-
-# 주행 로그 오프라인 분석
-.venv/bin/python analysis/process_runs.py \
-  --states logs/<telemetry>.csv --transitions logs/<transitions>.csv \
-  --output-dir logs/analysis-out --mode esp32 --fit
 ```

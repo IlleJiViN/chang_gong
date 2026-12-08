@@ -16,8 +16,7 @@ from generate_tags import (
     render_tag_card,
     write_grayscale_pdf,
 )
-from laptop_demo import annotate_tags, build_detector, build_parser
-from publish import observe
+from camera_stream import annotate_tags, build_detector
 
 
 def _detector_25h9():
@@ -212,9 +211,13 @@ class AprilTag25h9Test(unittest.TestCase):
         _warp_marker_onto_frame(frame, dictionary, 0, boat_corners, camera_matrix, rvec, tvec)
         _warp_marker_onto_frame(frame, dictionary, 20, target_corners, camera_matrix, rvec, tvec)
 
-        boat, target = observe(frame, geometry, target_tag=20, tag_height=0.0, battery=None, min_fixed_tags=2)
+        tags = geometry.detect_tags(frame)
+        self.assertIn(20, tags)
+        est = geometry.estimate_frame(tags, tags[20].mean(axis=0), now_s=1.0)
+        boat, target = est["boat"], est["target"]
         self.assertIsNotNone(boat)
         self.assertIsNotNone(target)
+        assert boat is not None and target is not None
         self.assertLess(math.hypot(boat["x_m"] - boat_gt[0], boat["y_m"] - boat_gt[1]), 0.015)
         yaw_err = ((boat["yaw_deg"] - boat_gt[2] + 180) % 360) - 180
         self.assertLess(abs(yaw_err), 1.0)
@@ -233,14 +236,7 @@ class AprilTag25h9Test(unittest.TestCase):
             self.assertTrue(raw.endswith(b"%%EOF\n"))
             self.assertIn(b"841.8898 595.2756", raw)
 
-    def test_laptop_demo_helpers_without_gui(self):
-        parser = build_parser()
-        cap_args = parser.parse_args(["capture", "--camera", "0", "--cols", "9", "--rows", "6"])
-        self.assertEqual(cap_args.command, "capture")
-        self.assertEqual(cap_args.cols, 9)
-        prev_args = parser.parse_args(["preview", "--camera", "0", "--model", "vision/models/yolo11n.pt"])
-        self.assertEqual(prev_args.command, "preview")
-
+    def test_tag_detector_and_annotate_helpers(self):
         detector = build_detector("DICT_APRILTAG_25h9")
         card, _ = render_tag_card(0, 60.0, "BOAT PRIMARY", is_boat=True)
         bgr = cv2.cvtColor(card, cv2.COLOR_GRAY2BGR)
@@ -781,36 +777,6 @@ class AprilTag25h9Test(unittest.TestCase):
             self.assertFalse(payload["frames"][3]["detected"])
             self.assertIsNone(payload["frames"][3]["bbox_xyxy"])
             self.assertTrue(payload["frames"][4]["ignored_inside_tag"])
-
-    def test_export_pink_session_from_synthetic_video(self):
-        import json
-        import tempfile
-        from pathlib import Path
-        from vision.export_pink_session import export_video_to_session
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            vid_path = root / "sample.mp4"
-            out_dir = root / "exported_session"
-            writer = cv2.VideoWriter(str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (640, 480))
-            self.assertTrue(writer.isOpened())
-            try:
-                for i in range(6):
-                    frame = np.full((480, 640, 3), (75, 55, 25), dtype=np.uint8)
-                    if i < 4:
-                        cv2.ellipse(frame, (300 + i * 10, 260), (26, 22), 0, 0, 360, (175, 65, 235), -1)
-                    writer.write(frame)
-            finally:
-                writer.release()
-
-            summary = export_video_to_session(vid_path, out_dir, preview=True, write_labels=True)
-            self.assertEqual(summary["frames_saved"], 6)
-            self.assertGreaterEqual(summary["frames_detected"], 4)
-            self.assertTrue((out_dir / "preview.mp4").is_file())
-            self.assertTrue((out_dir / "images" / "0.png").is_file())
-            self.assertTrue((out_dir / "images" / "5.png").is_file())
-            data = json.loads((out_dir / "detections.json").read_text(encoding="utf-8"))
-            self.assertEqual(len(data["frames"]), 6)
 
     def test_rescue_yolo_catalog_and_optional_ncnn_inference(self):
         from pathlib import Path

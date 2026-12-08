@@ -36,7 +36,6 @@ from boat_vision import (  # noqa: E402
 )
 from detect_pink import PinkDetector, draw_box  # noqa: E402
 from detect_yolo import YoloDetector  # noqa: E402
-from laptop_demo import ROLE_LABELS, annotate_tags, build_detector  # noqa: E402
 from pose_graph import (  # noqa: E402
     FrozenStaticMap,
     ScanFrame,
@@ -49,6 +48,41 @@ from pose_graph import (  # noqa: E402
 )
 from session_recorder import VisionSessionRecorder  # noqa: E402
 from world_map import GlobalWorldMap  # noqa: E402
+
+ROLE_LABELS = {
+    0: "0:BOAT",
+    1: "1:EAST(+X)",
+    2: "2:WEST(-X)",
+    3: "3:SOUTH(-Y)",
+    4: "4:NORTH(+Y)",
+    20: "20:TARGET",
+}
+
+
+def build_detector(family: str = "DICT_APRILTAG_25h9") -> cv2.aruco.ArucoDetector:
+    if not family.startswith("DICT_APRILTAG_") or not hasattr(cv2.aruco, family):
+        raise ValueError(f"unknown OpenCV AprilTag family {family!r}")
+    dictionary = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, family))
+    params = cv2.aruco.DetectorParameters()
+    params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    return cv2.aruco.ArucoDetector(dictionary, params)
+
+
+def annotate_tags(vis: np.ndarray, corners, ids) -> list[int]:
+    """Draw detected AprilTag outlines, TL(0) marker, and role labels on a BGR frame."""
+    detected_ids: list[int] = []
+    if ids is None:
+        return detected_ids
+    for marker_id, quad in zip(ids.flatten().tolist(), corners):
+        detected_ids.append(int(marker_id))
+        pts = np.round(quad.reshape(4, 2)).astype(np.int32)
+        cv2.polylines(vis, [pts], isClosed=True, color=(0, 220, 80), thickness=2, lineType=cv2.LINE_AA)
+        cv2.circle(vis, tuple(pts[0]), 5, (0, 80, 255), -1, lineType=cv2.LINE_AA)
+        label = ROLE_LABELS.get(int(marker_id), f"ID:{marker_id}")
+        tx, ty = int(pts[0][0]), max(22, int(pts[0][1]) - 8)
+        cv2.putText(vis, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(vis, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 140), 1, cv2.LINE_AA)
+    return sorted(detected_ids)
 
 
 @dataclass(frozen=True)

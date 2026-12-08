@@ -14,7 +14,6 @@
     "dev:web": "vite",
     "start": "node scripts/dev.mjs --preview",
     "test:server": "python3 -m unittest discover -s server -p \"test_*.py\" -v",
-    "live": "node scripts/live.mjs",
     "test:vision": "python3 -m unittest discover -s vision -p \"test_*.py\" -v"
   },
   "dependencies": {
