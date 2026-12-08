@@ -9,6 +9,7 @@
 
 ## 2. Hard Invariants (Never Violate)
 - **Do NOT modify `src/simulation/*`**.
+- **Pure NumPy + OpenCV in Python**: Do not introduce `scipy` dependencies in `vision/` or `server/` (`scipy` is not installed in `.venv` or system Python).
 - **Secrets & large binaries stay untracked**: Never commit `.env`, `firmware/visionboat_esp32/secrets.h`, `logs/`, `weights/`, `firmware/**/build/`, `vision/models/*.pt`, or `vision/*.local.json`. Templates live in `.env.example` and `firmware/visionboat_esp32/secrets.h.example`.
 - **Loopback proxy bypass**: Always pass `--noproxy '*'` to `curl` for `127.0.0.1` (and `urllib.request.ProxyHandler({})` in Python).
 - **Camera capture resolution**: Keep `640×480` with `--rotate 90` (`rescue-yolo`, `conf=0.35`); do not change to Full HD unless explicitly requested. Keep `_safe_read_frame()` in `vision/camera_stream.py`.

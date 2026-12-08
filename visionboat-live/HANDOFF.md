@@ -19,8 +19,9 @@
 | **ESP32 v0.3.0 펌웨어** | DRV8833 모터(최소 `70%`·소프트램프), MG996R 조향서보(`1150~1850µs`), MPU-9250 9축 IMU, mDNS(`esp32-boat.local`), `esp_http_server` HTTP/1.1 + Bearer 인증 + Watchdog 정지 | [visionboat_esp32.ino](firmware/visionboat_esp32/visionboat_esp32.ino), [secrets.h.example](firmware/visionboat_esp32/secrets.h.example) |
 | **저지연 Python 브리지 & Vite 프록시** | `HTTP/1.1` + `TCP_NODELAY`, Vite `http.Agent({ keepAlive: true, maxSockets: 16 })`, `Esp32Boat` 0.32s 타임아웃 + keep-alive 재연결, 브라우저 폴러 통합(`liveFeedStore.ts`로 Chrome 6소켓 포화 해소) | [server/bridge.py](server/bridge.py), [vite.config.ts](vite.config.ts), [src/api/liveFeedStore.ts](src/api/liveFeedStore.ts) |
 | **Raspberry Pi Pan-Tilt 제어** | SSH JSON-line 드라이버(`PANTILT_MODE=pi`), PCA9685 `0x40` stale-50Hz 상태 자동 복구, **팬 하한 `65°` (`pan [65.0, 135.0]`, `tilt [0.0, 180.0]`)** 전 계층 동기화 | [server/pantilt_driver.py](server/pantilt_driver.py), [server/pantilt_bridge.py](server/pantilt_bridge.py), [server/pantilt-limits.json](server/pantilt-limits.json) |
-| **비전 스트림 (YOLO26n NCNN + AprilTag 25h9)** | 기본 캡처 `640×480` + **`--rotate 90`** (시계방향 90° 세로 수조 뷰 `480×640`), `rescue-yolo` (`512×288`, `conf=0.35`, NCNN), OpenCV 4.14 MJPG 손상 프레임 크래시 방어(`_safe_read_frame()`), 회전 역변환(`_unrotate_point()`)으로 원 센서 Pan-Tilt 축 보존, **4방향 순회 매핑(`--patrol`) 및 `GlobalWorldMap` 가속·속도 기반 연속 예측** | [vision/camera_stream.py](vision/camera_stream.py), [vision/world_map.py](vision/world_map.py), [vision/detect_yolo.py](vision/detect_yolo.py), [vision/boat_vision.py](vision/boat_vision.py), [vision/models/rescue_ncnn_model](vision/models/rescue_ncnn_model) |
-| **3D 수조 시각화 & Full PID 타겟 유도** | 3D 수조 내 핫핑크(`#EC4899`) `'핑크 요구조자'` 마커 및 1.5초 깜빡임 유지, Full PID(`kp=0.85, ki=0.12, kd=0.14`, 안티와인드업), `P` / `Enter` 키 및 `PID 대상 찾아가기 (P)` 버튼, 키보드(WASD/방향키) + Xbox 패드 | [src/scene/buildModels.ts](src/scene/buildModels.ts), [src/components/TankScene3D.tsx](src/components/TankScene3D.tsx), [src/utils/boatGuidance.ts](src/utils/boatGuidance.ts), [src/components/ArrowDriveDashboard.tsx](src/components/ArrowDriveDashboard.tsx) |
+| **비전 스트림 (YOLO26n NCNN + AprilTag 25h9 + Pose-Graph SLAM)** | 기본 캡처 `640×480` + **`--rotate 90`** (`480×640`), `rescue-yolo` (`512×288`, `conf=0.35`, NCNN), OpenCV 4.14 MJPG 손상 프레임 방어(`_safe_read_frame()`), `--scan-once` 1회 스캔 동결, [pose_graph.py](vision/pose_graph.py)의 동시 검출 IPPE 실측 거리 기반 Pose-Graph SLAM + 3-DOF 고정 마운트 BA + 고립 태그(Stage 7.5) + `ServoKinematics` + MAD 거리 이상치 필터 + 증분 태그 확장(`expand_frozen_map_with_covisible_tag`), `vision/frozen_map.local.json`·`vision/intrinsics.local.json` 자동 저장/로드, 3프레임 연속 `>5.5cm` 거리 불일치 시 재배치 자동 무효화·재정합, 동결 전 `multitag_distance` 무설정 보정, 실시간 수조 경계 `0.60~0.90m` → `0.58m` 내벽 클램프 및 `>0.90m` 오검출 기각 | [vision/camera_stream.py](vision/camera_stream.py), [vision/pose_graph.py](vision/pose_graph.py), [vision/world_map.py](vision/world_map.py), [vision/detect_yolo.py](vision/detect_yolo.py), [vision/boat_vision.py](vision/boat_vision.py), [vision/boat_calibrate.py](vision/boat_calibrate.py) |
+| **서버 20Hz 비충돌 자율주행 & 상태 융합** | [autopilot.py](server/autopilot.py) (`MarineAutopilot` 20Hz, 7단계 상태 머신 `LOST_HOLD`/`WALL_ESCAPE`/`ALIGN_TURN`/`APPROACH`/`DECEL_COAST`/`ACTIVE_BRAKE`/`ARRIVED`, 안전 이격반경 `stop_dist_m=0.24m`, 예측 활주거리 $d_{\text{coast}}=v_{\text{close}}(\tau_{\text{drag}}+t_{\text{lat}})$, 도착 안정화 `arrive_hold_ms=350ms`, 실측 항력 동정 `GET /api/autopilot/identify_drag`), [fusion.py](server/fusion.py) (`VISIONBOAT_STATIC_TARGET=1`, `VISIONBOAT_AUTO_GYRO_BIAS=1`, 지수 항력 감쇠 예측, 실시간 `0.60~0.90m` → `0.58m` 클램프 & `>0.90m` 기각) | [server/autopilot.py](server/autopilot.py), [server/fusion.py](server/fusion.py), [server/bridge.py](server/bridge.py) |
+| **3D/2D 수조 시각화 & UI 제어** | [TankScene3D.tsx](src/components/TankScene3D.tsx) (`핑크 요구조자` 3D 마커 및 1.5초 깜빡임 유지), [LivePoolMap.tsx](src/components/LivePoolMap.tsx) (학습 앵커 `#1~#4`, `0.24m` 안전 반경 링, 예측 활주 벡터, `MAP FROZEN` 배지, `pos_sigma_m`), [CameraYoloPanel.tsx](src/components/CameraYoloPanel.tsx) (동결 좌표, 태그 간 실측 거리, 재배치 감지 배지), [ArrowDriveDashboard.tsx](src/components/ArrowDriveDashboard.tsx) (서버 20Hz 자율주행 토글 `P`/`Enter`, `항력 시정수 τ` 입력 + `실측 항력 동정 (τ)` 버튼, 키보드 + Xbox 패드) | [src/components/TankScene3D.tsx](src/components/TankScene3D.tsx), [src/components/LivePoolMap.tsx](src/components/LivePoolMap.tsx), [src/components/CameraYoloPanel.tsx](src/components/CameraYoloPanel.tsx), [src/utils/boatGuidance.ts](src/utils/boatGuidance.ts), [src/components/ArrowDriveDashboard.tsx](src/components/ArrowDriveDashboard.tsx) |
 | **세션 데이터 로깅 & 오프라인 가공** | 텔레메트리 CSV / 전이 CSV / 비전 raw PNG + detections JSON 세션 기록 | [server/telemetry.py](server/telemetry.py), [server/dataset_logger.py](server/dataset_logger.py), [vision/session_recorder.py](vision/session_recorder.py), [analysis/process_runs.py](analysis/process_runs.py) |
 
 ### 남은 하드웨어·현장 과제 (소프트웨어 버그 아님 — 현장 대응 필요)
@@ -30,8 +31,9 @@
    - 대책: 만충 배터리/고방전 전원 사용, ESP32 5V/3.3V 전원부 대용량 전해/세라믹 커패시터 보강, 필요 시 [visionboat_esp32.ino](firmware/visionboat_esp32/visionboat_esp32.ino#L49)의 `WATCHDOG_MS`(현재 `500ms`) 등 튜닝 후 USB 재플래싱.
 2. **노트북 Wi-Fi 절전(`power_save on`) 지연**:
    - 일부 무선랜에서 절전 모드로 50~150ms 스파이크 발생 → 시연 전 `sudo iw dev <wlan-if> set power_save off` 권장.
-3. **실수조 PID 게인·벽 회피 파라미터 미세조정**:
-   - 현재 기본값 `kp=0.85, ki=0.12, kd=0.14, stopDistM=0.15, slowDistM=0.38, cruiseForwardPct=75, pulseMode=true`. 수조 물 저항·선체 조향각에 맞춰 UI에서 튜닝 후 기본값 확정.
+3. **실수조 PID·항력 파라미터 및 카메라 내부 파라미터 보정**:
+   - 현재 기본값 `kp=0.85, ki=0.12, kd=0.14, stop_dist_m=0.24, slow_dist_m=0.38, drag_tau_s=0.55, arrive_hold_ms=350, cruise_forward_pct=70, pulse_mode=true`.
+   - 실물 주행 후 UI의 **`실측 항력 동정 (τ)`** 버튼(`/api/autopilot/identify_drag`)으로 실제 수조의 `drag_tau_s`를 맞추고, 초기 1회 `boat_calibrate.py --intrinsics-only --overwrite --output vision/intrinsics.local.json ...`로 카메라 내부 파라미터를 저장하면 거리 역산 정확도가 높아집니다.
 4. **대용량 비전 세션 백업 위치 (Git 제외)**:
    - 기존 수집 세션 아카이브(`vision_sessions_20261208.zip`, 2.4 GB, raw PNG 5,922장)는 용량 제한으로 Git에 포함하지 않고 Google Drive에 보관됨 (`gdrive:visionboat_datasets/vision_sessions_20261208.zip`, File ID: `1bVQYx20uvvSFSDc8xCTYYhvVUFxsuJJ0`).
 
@@ -45,16 +47,16 @@
 - **비전 카메라 서버 (`vision/camera_stream.py`)**: `http://127.0.0.1:8795`
 
 ### 핵심 파일 안내
-- `scripts/setup.sh`, `scripts/deploy_pi.sh`, `run_esp32.sh`: 원커맨드 환경 구축, Pi Pan-Tilt 배포, 통합 실행기
-- `server/bridge.py`: REST API(`/api/health`, `/api/connection`, `/api/boat/*`, `/api/pantilt/*`, `/api/vision`, `/api/telemetry*`, `/api/transitions.csv`), `MockBoat` / `Esp32Boat` / `PanTilt`
-- `server/fusion.py`: 카메라 AprilTag 포즈와 ESP32 `gyro-Z` 시간 동기 융합 및 단기 예측 (`VISIONBOAT_KINEMATIC_HOLD_MS=60000`, `VISIONBOAT_TARGET_HOLD_MS=60000`으로 순회 중 미관측 시에도 속도·가속도 연속 예측 유지)
+- `scripts/setup.sh`, `scripts/deploy_pi.sh`, `run_esp32.sh`: 원커맨드 환경 구축, Pi Pan-Tilt 배포, 통합 실행기 (`run_esp32.sh` 기본값: `VISIONBOAT_SCAN_ONCE=1`, `VISIONBOAT_PATROL=0`, `VISIONBOAT_STATIC_TARGET=1`, `VISIONBOAT_AUTO_GYRO_BIAS=1`)
+- `server/bridge.py` + `server/autopilot.py`: REST API(`/api/health`, `/api/connection`, `/api/boat/*`, `/api/pantilt/*`, `/api/autopilot/{start,stop,status,identify_drag}`, `/api/vision`, `/api/telemetry*`, `/api/transitions.csv`), `MockBoat` / `Esp32Boat` / `PanTilt`, 20Hz 비충돌 자율주행(`MarineAutopilot`)
+- `server/fusion.py`: 카메라 AprilTag 포즈와 ESP32 `gyro-Z` 시간 동기 융합, 지수 항력 감쇠 예측(`VISIONBOAT_KINEMATIC_HOLD_MS=60000`, `VISIONBOAT_TARGET_HOLD_MS=60000`), 실시간 `0.60~0.90m` → `0.58m` 내벽 클램프 및 `>0.90m` 기각
 - `server/pantilt_bridge.py` + `server/pantilt_driver.py` + `server/pantilt-limits.json`: Pi SSH JSON-line 통신 및 PCA9685 I²C 서보 제어 (`pan [65°, 135°]`, `tilt [0°, 180°]`)
-- `vision/camera_stream.py` + `vision/world_map.py`: 웹캠 MJPG 캡처, 90° 회전, YOLO26n NCNN/Pink/AprilTag 추론, `_PanTiltTracker` 순회(`--patrol`)/추적 루프, `GlobalWorldMap` 동서남북 글로벌 좌표 유지 및 `p + v*dt + 0.5*a*dt^2` 예측 (`/camera/status.world_map`)
+- `vision/camera_stream.py` + `vision/pose_graph.py` + `vision/world_map.py`: 웹캠 MJPG 캡처, 90° 회전, YOLO26n NCNN/Pink/AprilTag 추론, `_PanTiltTracker` `--scan-once`/순회/추적 루프, 동시 검출 IPPE 실측 거리 기반 Pose-Graph SLAM + 3-DOF 고정 마운트 BA + 고립 태그 등록(Stage 7.5) + 재배치 자동 무효화 + 증분 태그 확장, `vision/frozen_map.local.json` & `vision/intrinsics.local.json` 자동 로드/저장, `GlobalWorldMap` 수조 내벽 클램프·항력 감쇠 예측 (`/camera/status.world_map` · `map_scan`)
 - `vision/detect_yolo.py`: `rescue_ncnn_model` (`ncnn` 2-thread CPU 추론, 시스템 Python 호환용 optional import guard 포함)
-- `vision/boat_vision.py`: AprilTag `25h9` 자세 추정 (`recalibrate_interval_s=0.25`), `scale_calibration`의 가로/세로 축 스왑(`90°`/`270°` 회전 시), `tank_bounds_xy_m` (`[-0.68, 0.68]`)
-- `src/utils/boatGuidance.ts`: Full PID 타겟 유도기 + 벽 경계 탈출 상태 머신(`IDLE` / `ALIGN_TURN` / `APPROACH` / `WALL_ESCAPE` / `LOST_HOLD` / `ARRIVED`)
+- `vision/boat_vision.py` + `vision/boat_calibrate.py`: AprilTag `25h9` 자세 추정 (`recalibrate_interval_s=0.25`, 동결 전 `multitag_distance` 무설정 보정, `_locate_boat` 내벽 `0.58m` 클램프 & `>0.90m` 기각), `--intrinsics-only --overwrite` 체커보드 보정, `scale_calibration`의 가로/세로 축 스왑(`90°`/`270°` 회전 시), `tank_bounds_xy_m` (`[-0.68, 0.68]`)
+- `src/utils/boatGuidance.ts`: Full PID + 관성 활주 감속(`DECEL_COAST`) + 조건부 역추진 제동(`ACTIVE_BRAKE`) + `350ms` 도착 안정화(`arriveHoldMs`) + 벽 경계 탈출 상태 머신
 - `src/api/liveFeedStore.ts` + `src/hooks/useBoatApi.ts` + `src/hooks/usePanTiltApi.ts`: 소켓 고갈 방지 공유 폴러 및 명령 루프
-- `src/components/ArrowDriveDashboard.tsx` + `src/components/CameraYoloPanel.tsx` + `src/components/BoatApiPanel.tsx` + `src/components/TankScene3D.tsx`: UI 제어·상태 패널 및 3D 뷰
+- `src/components/ArrowDriveDashboard.tsx` + `src/components/LivePoolMap.tsx` + `src/components/CameraYoloPanel.tsx` + `src/components/BoatApiPanel.tsx` + `src/components/TankScene3D.tsx`: UI 제어(항력 동정 포함)·2D 안전 오버레이·실측 거리/재배치 표시·3D 뷰
 - `src/simulation/*`: **시뮬레이션 전용 보존 영역 (절대 수정 금지)**
 
 ---
@@ -90,8 +92,11 @@
 6. **Python 버전 분리 (`.venv` 3.11 vs 시스템 Python)**:
    - `ncnn` 휠은 `.venv` (Python 3.11)에 설치됩니다. 시스템 `python3` (예: 3.14)에서도 `npm run test:vision`이 통과하도록 [vision/detect_yolo.py](vision/detect_yolo.py) 상단의 `try: import ncnn except ImportError: ncnn = None` 가드를 유지해야 합니다.
    - 실제 카메라/추론은 반드시 `.venv/bin/python`으로 실행하세요.
-7. **`src/simulation/*` 수정 금지 & 민감정보 커밋 금지**:
-   - `.env`, `firmware/visionboat_esp32/secrets.h`, `logs/`, `weights/`, `*.pt`는 절대 git에 추가하지 마세요.
+7. **`src/simulation/*` 수정 금지 & 민감정보/로컬 산출물 커밋 금지**:
+   - `.env`, `firmware/visionboat_esp32/secrets.h`, `vision/*.local.json`(`frozen_map.local.json`, `intrinsics.local.json`), `logs/`, `weights/`, `*.pt`는 절대 git에 추가하지 마세요.
+   - `vision/frozen_map.local.json`은 태그 재배치(`>5.5cm` 오차 3프레임 연속) 감지 시 `camera_stream.py`가 자동으로 삭제하고 새 배치 기준으로 재동결합니다.
+8. **순수 NumPy + OpenCV 유지 (`scipy` 미설치)**:
+   - `.venv` 및 시스템 Python에 `scipy`가 설치되어 있지 않습니다. `vision/pose_graph.py` 등 모든 최적화(LM/Wahba SVD)는 순수 `numpy` + `cv2`로 작성하며 `scipy` import를 추가하지 마세요.
 
 ---
 
@@ -101,10 +106,10 @@
 ```bash
 ./scripts/setup.sh --check
 npm run typecheck
-npm test
-npm run test:server
-npm run test:vision
-.venv/bin/python -m unittest discover -s vision -p "test_*.py" -v
+npm test              # 66 tests (ts/tsx)
+npm run test:server   # 61 tests (server + autopilot + fusion)
+npm run test:vision   # 35 tests (system python3)
+.venv/bin/python -m unittest discover -s vision -p "test_*.py" -v  # 35 tests (.venv + ncnn)
 npm run build
 ```
 
@@ -114,6 +119,8 @@ curl --noproxy '*' -s http://127.0.0.1:8796/api/health
 curl --noproxy '*' -s http://127.0.0.1:8796/api/connection
 curl --noproxy '*' -s http://127.0.0.1:8796/api/boat/status
 curl --noproxy '*' -s http://127.0.0.1:8796/api/pantilt/status
+curl --noproxy '*' -s http://127.0.0.1:8796/api/autopilot/status
+curl --noproxy '*' -s http://127.0.0.1:8796/api/autopilot/identify_drag
 curl --noproxy '*' -s http://127.0.0.1:8795/camera/status
 ```
 
