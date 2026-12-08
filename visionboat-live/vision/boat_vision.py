@@ -34,9 +34,21 @@ import cv2
 import numpy as np
 
 try:
-    from .pose_graph import FrozenStaticMap, ServoKinematics
+    from .pose_graph import (
+        FrozenStaticMap,
+        ServoKinematics,
+        check_frozen_map_distance_consistency,
+        measure_covisible_pairs,
+        solve_layout_free_multitag_frame,
+    )
 except ImportError:
-    from pose_graph import FrozenStaticMap, ServoKinematics
+    from pose_graph import (
+        FrozenStaticMap,
+        ServoKinematics,
+        check_frozen_map_distance_consistency,
+        measure_covisible_pairs,
+        solve_layout_free_multitag_frame,
+    )
 
 
 def _array(value, shape, label):
@@ -318,7 +330,24 @@ class BoatVision:
         self._servo_kinematics = None
         self._frozen_rms_px = None
         self._last_update_mode = "none"
+        self._fixed_mount_center = None
+        self._mount_samples.clear()
+        self._learned_world_tags.clear()
+        self._cached_camera = None
+        self._last_anchor_ids = []
+        self._last_rms_px = None
         self.calibration = self._initial_calibration
+
+    def _fixed_tag_size_m(self) -> float:
+        for corners in self._initial_calibration.world_tags.values():
+            side = float(np.linalg.norm(corners[1] - corners[0]))
+            if math.isfinite(side) and side > 0.01:
+                return side
+        return 0.08
+
+    def _floor_z_m(self) -> float:
+        zs = [float(corners[:, 2].mean()) for corners in self._initial_calibration.world_tags.values()]
+        return float(sum(zs) / len(zs)) if zs else -0.21
 
     def set_calibration_locked(
         self,
@@ -649,22 +678,44 @@ class BoatVision:
 
     def _best_multitag_solution(
         self, tag_corners: dict[int, np.ndarray], ids: list[int]
-    ) -> tuple[np.ndarray, np.ndarray, float, dict[int, np.ndarray]] | None:
+    ) -> tuple[np.ndarray, np.ndarray, float, dict[int, np.ndarray], str] | None:
         cal = self.calibration
         pixels = np.vstack([_array(tag_corners[tag], (4, 2), f"visible tag {tag}") for tag in ids])
         points = np.vstack([cal.world_tags[tag] for tag in ids])
         exact_learned = {tag: cal.world_tags[tag].copy() for tag in ids}
-        candidates: list[tuple[np.ndarray, np.ndarray, float, dict[int, np.ndarray]]] = []
+        fixed_candidates: list[tuple[np.ndarray, np.ndarray, float, dict[int, np.ndarray]]] = []
         for rotation, translation, rms in self._poses_with_rms(points, pixels):
             center = -rotation.T @ translation
             if center[2] > cal.water_z_m:
-                candidates.append((rotation.T, center, rms, exact_learned))
+                fixed_candidates.append((rotation.T, center, rms, exact_learned))
         inv = self._solve_orientation_invariant_camera(tag_corners, ids)
         if inv is not None:
-            candidates.append(inv)
-        if not candidates:
-            return None
-        return min(candidates, key=lambda cand: cand[2])
+            fixed_candidates.append(inv)
+        fixed_cand = min(fixed_candidates, key=lambda cand: cand[2]) if fixed_candidates else None
+
+        tank_r = 0.60
+        if cal.tank_bounds_xy_m is not None:
+            tank_r = max(0.30, min(abs(cal.tank_bounds_xy_m[2]), abs(cal.tank_bounds_xy_m[0])))
+        dist_res = solve_layout_free_multitag_frame(
+            cal.camera_matrix,
+            cal.dist_coeffs,
+            tag_corners,
+            ids,
+            fixed_tag_size_m=self._fixed_tag_size_m(),
+            floor_z_m=self._floor_z_m(),
+            water_z_m=cal.water_z_m,
+            tank_radius_m=tank_r,
+            max_reprojection_error_px=cal.max_reprojection_error_px,
+            existing_learned_tags=self._learned_world_tags or None,
+        )
+        if dist_res is not None:
+            wfc_d, center_d, rms_d, learned_d, pairs_d = dist_res
+            cal_ok, _, _ = check_frozen_map_distance_consistency(cal.world_tags, pairs_d, tol_m=0.04)
+            if not cal_ok or fixed_cand is None or (rms_d + 1.5 < fixed_cand[2]):
+                return wfc_d, center_d, rms_d, learned_d, "multitag_distance"
+        if fixed_cand is not None:
+            return fixed_cand[0], fixed_cand[1], fixed_cand[2], fixed_cand[3], "multitag"
+        return None
 
     def calibration_status(self, *, now_s: float | None = None) -> dict:
         now = time.monotonic() if now_s is None else now_s
@@ -790,23 +841,45 @@ class BoatVision:
             try:
                 if self.static_mount and self._fixed_mount_center is not None:
                     if len(ids) >= 2:
-                        if len(self._mount_samples) < 5 or any(tid not in self._learned_world_tags for tid in ids):
+                        reanchored = False
+                        relocated_learned = False
+                        if len(self._learned_world_tags) >= 2:
+                            _, live_pairs = measure_covisible_pairs(
+                                cal.camera_matrix,
+                                cal.dist_coeffs,
+                                tag_corners,
+                                self._fixed_tag_size_m(),
+                                ids=ids,
+                            )
+                            learned_ok, _, _ = check_frozen_map_distance_consistency(
+                                self._learned_world_tags, live_pairs, tol_m=0.055
+                            )
+                            relocated_learned = not learned_ok
+                        if relocated_learned or len(self._mount_samples) < 5 or any(tid not in self._learned_world_tags for tid in ids):
                             mt = self._best_multitag_solution(tag_corners, ids)
                             if mt is not None:
-                                _wfc_m, center_m, rms_m, learned_m = mt
-                                if rms_m <= 6.0 and float(np.linalg.norm(center_m - self._fixed_mount_center)) <= 0.25:
+                                wfc_m, center_m, rms_m, learned_m, mode_m = mt
+                                if relocated_learned and mode_m == "multitag_distance" and rms_m <= 6.0:
+                                    self._fixed_mount_center = center_m.copy()
+                                    self._mount_samples = [center_m.copy()]
+                                    self._learned_world_tags = {tid: lpts.copy() for tid, lpts in learned_m.items()}
+                                    chosen = (wfc_m, center_m.copy(), rms_m)
+                                    update_mode = mode_m
+                                    reanchored = True
+                                elif rms_m <= 6.0 and float(np.linalg.norm(center_m - self._fixed_mount_center)) <= 0.25:
                                     if len(self._mount_samples) < 5:
                                         self._mount_samples.append(center_m.copy())
                                         self._fixed_mount_center = np.median(np.vstack(self._mount_samples), axis=0)
                                     for tid, lpts in learned_m.items():
                                         if tid not in self._learned_world_tags or rms_m <= 3.5:
                                             self._learned_world_tags[tid] = lpts.copy()
-                        pixels = np.vstack([_array(tag_corners[tag], (4, 2), f"visible tag {tag}") for tag in ids])
-                        points = np.vstack([self._learned_world_tags.get(tag, cal.world_tags[tag]) for tag in ids])
-                        rot_res = self._solve_rotation_fixed_center(self._fixed_mount_center, points, pixels)
-                        if rot_res is not None:
-                            chosen = (rot_res[0], self._fixed_mount_center.copy(), rot_res[1])
-                            update_mode = "anchor_svd"
+                        if not reanchored:
+                            pixels = np.vstack([_array(tag_corners[tag], (4, 2), f"visible tag {tag}") for tag in ids])
+                            points = np.vstack([self._learned_world_tags.get(tag, cal.world_tags[tag]) for tag in ids])
+                            rot_res = self._solve_rotation_fixed_center(self._fixed_mount_center, points, pixels)
+                            if rot_res is not None:
+                                chosen = (rot_res[0], self._fixed_mount_center.copy(), rot_res[1])
+                                update_mode = "anchor_svd"
                     else:
                         obs_px = _array(tag_corners[ids[0]], (4, 2), f"visible tag {ids[0]}")
                         rot1 = self._solve_single_tag_rotation_fixed_center(self._fixed_mount_center, ids[0], obs_px)
@@ -837,13 +910,13 @@ class BoatVision:
                     else:
                         mt = self._best_multitag_solution(tag_corners, ids)
                         if mt is not None:
-                            wfc_m, center_m, rms_m, learned_m = mt
+                            wfc_m, center_m, rms_m, learned_m, mode_m = mt
                             if self.static_mount:
                                 self._fixed_mount_center = center_m.copy()
                                 self._mount_samples = [center_m.copy()]
                                 self._learned_world_tags.update({tid: pts.copy() for tid, pts in learned_m.items()})
                             chosen = (wfc_m, center_m.copy(), rms_m)
-                            update_mode = "multitag"
+                            update_mode = mode_m
             except (TypeError, ValueError):
                 chosen = None
 

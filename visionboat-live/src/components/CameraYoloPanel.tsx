@@ -112,6 +112,9 @@ type MapScanInfo = {
   seen_tag_ids: number[];
   co_visible_edges: [number, number][];
   isolated_registered_ids?: number[];
+  pair_distances_m?: Record<string, number>;
+  live_pair_distances_m?: Record<string, number>;
+  relocation_detected?: boolean;
   loaded_from_disk?: boolean;
   saved_path?: string | null;
   rms_px: number | null;
@@ -812,6 +815,26 @@ export function CameraYoloPanel({ compact = false }: { compact?: boolean } = {})
                 .join(' ')}
             </p>
           )}
+          {(() => {
+            const distMap =
+              mapScan?.pair_distances_m && Object.keys(mapScan.pair_distances_m).length > 0
+                ? mapScan.pair_distances_m
+                : mapScan?.live_pair_distances_m;
+            if (!distMap || Object.keys(distMap).length === 0) return null;
+            return (
+              <p className="text-[10px] text-slate-600">
+                태그 간 실측거리:{' '}
+                {Object.entries(distMap)
+                  .map(([pair, dist]) => `#${pair.replace('-', '↔#')} ${Number(dist).toFixed(2)}m`)
+                  .join(' · ')}
+                {mapScan?.relocation_detected && (
+                  <span className="ml-1.5 rounded bg-amber-100 px-1 py-0.5 font-sans font-bold text-amber-800">
+                    재배치 감지 · 자동 재정합
+                  </span>
+                )}
+              </p>
+            );
+          })()}
           {mapScan?.error && <p className="font-sans font-semibold text-rose-700">{mapScan.error}</p>}
         </div>
       )}

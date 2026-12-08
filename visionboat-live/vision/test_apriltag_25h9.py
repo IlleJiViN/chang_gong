@@ -1474,6 +1474,195 @@ class AprilTag25h9Test(unittest.TestCase):
             self.assertAlmostEqual(float(loaded.camera_matrix[0, 0]), 620.0, delta=25.0)
             self.assertAlmostEqual(float(loaded.camera_matrix[1, 1]), 620.0, delta=25.0)
 
+    def test_adjacent_pair_distance_infers_true_radius_without_hardcoded_52cm(self):
+        from vision.boat_vision import default_cardinal_calibration
+        from vision.pose_graph import ScanFrame, StaticMapBuilder, tag_corners_from_pose
+
+        cal = default_cardinal_calibration(frame_size_px=(640, 480), fixed_tag_size_m=0.08, boat_tag_size_m=0.06)
+        # Adjacent pair only (1 and 3) placed inward at radius 0.34m (NOT 0.5203m)
+        gt_centers = {
+            1: (0.34, 0.00, math.radians(28.0)),
+            3: (0.00, -0.34, math.radians(-110.0)),
+        }
+        gt_tags = {tid: tag_corners_from_pose(cx, cy, yaw, 0.08, -0.21) for tid, (cx, cy, yaw) in gt_centers.items()}
+        cam_pos = np.array([0.42, -0.40, 0.72], dtype=np.float64)
+
+        builder = StaticMapBuilder(
+            cal.camera_matrix,
+            cal.dist_coeffs,
+            fixed_tag_size_m=0.08,
+            water_z_m=0.0,
+            floor_z_m=-0.21,
+            expected_tag_ids=(1, 2, 3, 4),
+            tank_radius_m=0.60,
+        )
+        targets = [(0.16, -0.16, -0.21), (0.12, -0.18, -0.21), (0.20, -0.12, -0.21), (0.17, -0.17, -0.21)]
+        for k, tgt in enumerate(targets):
+            rv, tv = _camera_look_at(cam_pos, tgt)
+            seen = {}
+            for tid, pts in gt_tags.items():
+                uv, _ = cv2.projectPoints(pts, rv, tv, cal.camera_matrix, cal.dist_coeffs)
+                uv2 = uv.reshape(4, 2)
+                self.assertTrue(np.all((uv2[:, 0] >= 5) & (uv2[:, 0] <= 635) & (uv2[:, 1] >= 5) & (uv2[:, 1] <= 475)))
+                seen[tid] = uv2
+            builder.add_frame(ScanFrame(pan_deg=85.0 + k * 2.0, tilt_deg=88.0 + k, tag_corners=seen))
+
+        frozen = builder.build()
+        self.assertIsNotNone(frozen)
+        assert frozen is not None
+        self.assertEqual(sorted(frozen.mapped_ids), [1, 3])
+        self.assertLess(math.hypot(frozen.tag_centers_xy[1][0] - 0.34, frozen.tag_centers_xy[1][1] - 0.0), 0.025)
+        self.assertLess(math.hypot(frozen.tag_centers_xy[3][0] - 0.0, frozen.tag_centers_xy[3][1] - (-0.34)), 0.025)
+
+    def test_live_multitag_distance_solver_works_before_freeze_when_tags_relocated(self):
+        from vision.boat_vision import BoatVision, default_cardinal_calibration
+        from vision.pose_graph import tag_corners_from_pose
+
+        cal = default_cardinal_calibration(frame_size_px=(640, 480), fixed_tag_size_m=0.08, boat_tag_size_m=0.06)
+        vision = BoatVision(cal, recalibrate_interval_s=0.25, static_mount=True)
+
+        # Relocated inward & asymmetric (default cal assumes 0.5203m radius)
+        gt_tags = {
+            1: tag_corners_from_pose(0.36, 0.02, math.radians(37.0), 0.08, -0.21),
+            3: tag_corners_from_pose(-0.01, -0.34, math.radians(-82.0), 0.08, -0.21),
+        }
+        cam_pos = np.array([0.45, -0.45, 0.74], dtype=np.float64)
+        rv, tv = _camera_look_at(cam_pos, (0.14, -0.14, -0.21))
+
+        half_b = cal.boat_tag_size_m / 2
+        boat_world = np.array([
+            [0.08 - half_b, -0.10 + half_b, 0.0],
+            [0.08 + half_b, -0.10 + half_b, 0.0],
+            [0.08 + half_b, -0.10 - half_b, 0.0],
+            [0.08 - half_b, -0.10 - half_b, 0.0],
+        ])
+        obs = {
+            tid: cv2.projectPoints(pts, rv, tv, cal.camera_matrix, cal.dist_coeffs)[0].reshape(4, 2)
+            for tid, pts in gt_tags.items()
+        }
+        obs[0] = cv2.projectPoints(boat_world, rv, tv, cal.camera_matrix, cal.dist_coeffs)[0].reshape(4, 2)
+
+        est = vision.estimate_frame(obs, now_s=1.0)
+        cal_info = est["calibration"]
+        self.assertTrue(cal_info["calibrated"])
+        self.assertEqual(cal_info["update_mode"], "multitag_distance")
+        self.assertLess(cal_info["reproj_px"], 2.0)
+        self.assertAlmostEqual(cal_info["cam_xyz"][2], float(cam_pos[2]), delta=0.04)
+        self.assertIsNotNone(est["boat"])
+        self.assertAlmostEqual(est["boat"]["x_m"], 0.08, delta=0.03)
+        self.assertAlmostEqual(est["boat"]["y_m"], -0.10, delta=0.03)
+
+    def test_frozen_map_distance_consistency_detects_relocation(self):
+        from vision.boat_vision import default_cardinal_calibration
+        from vision.pose_graph import (
+            ScanFrame,
+            StaticMapBuilder,
+            check_frozen_map_distance_consistency,
+            measure_covisible_pairs,
+            tag_corners_from_pose,
+        )
+
+        cal = default_cardinal_calibration(frame_size_px=(640, 480), fixed_tag_size_m=0.08, boat_tag_size_m=0.06)
+        layout_a = {
+            1: tag_corners_from_pose(0.48, 0.0, math.radians(15.0), 0.08, -0.21),
+            3: tag_corners_from_pose(0.0, -0.48, math.radians(-40.0), 0.08, -0.21),
+        }
+        layout_b = {
+            1: tag_corners_from_pose(0.33, 0.0, math.radians(15.0), 0.08, -0.21),
+            3: tag_corners_from_pose(0.0, -0.33, math.radians(-40.0), 0.08, -0.21),
+        }
+        cam_pos = np.array([0.48, -0.48, 0.80], dtype=np.float64)
+        rv, tv = _camera_look_at(cam_pos, (0.18, -0.18, -0.21))
+
+        builder = StaticMapBuilder(
+            cal.camera_matrix, cal.dist_coeffs, fixed_tag_size_m=0.08, water_z_m=0.0, floor_z_m=-0.21
+        )
+        obs_a = {
+            tid: cv2.projectPoints(pts, rv, tv, cal.camera_matrix, cal.dist_coeffs)[0].reshape(4, 2)
+            for tid, pts in layout_a.items()
+        }
+        obs_b = {
+            tid: cv2.projectPoints(pts, rv, tv, cal.camera_matrix, cal.dist_coeffs)[0].reshape(4, 2)
+            for tid, pts in layout_b.items()
+        }
+        builder.add_frame(ScanFrame(pan_deg=90.0, tilt_deg=90.0, tag_corners=obs_a))
+        builder.add_frame(ScanFrame(pan_deg=92.0, tilt_deg=90.0, tag_corners=obs_a))
+        frozen_a = builder.build()
+        self.assertIsNotNone(frozen_a)
+        assert frozen_a is not None
+
+        _, pairs_a = measure_covisible_pairs(cal.camera_matrix, cal.dist_coeffs, obs_a, 0.08)
+        ok_a, err_a, _ = check_frozen_map_distance_consistency(frozen_a.world_tags, pairs_a, tol_m=0.055)
+        self.assertTrue(ok_a)
+        self.assertLess(err_a, 0.02)
+
+        _, pairs_b = measure_covisible_pairs(cal.camera_matrix, cal.dist_coeffs, obs_b, 0.08)
+        ok_b, err_b, _ = check_frozen_map_distance_consistency(frozen_a.world_tags, pairs_b, tol_m=0.055)
+        self.assertFalse(ok_b)
+        self.assertGreater(err_b, 0.15)
+
+    def test_incremental_expansion_adds_newly_covisible_tag_without_moving_frozen_anchors(self):
+        from vision.boat_vision import default_cardinal_calibration
+        from vision.pose_graph import (
+            ScanFrame,
+            StaticMapBuilder,
+            expand_frozen_map_with_covisible_tag,
+            tag_corners_from_pose,
+        )
+
+        cal = default_cardinal_calibration(frame_size_px=(640, 480), fixed_tag_size_m=0.08, boat_tag_size_m=0.06)
+        gt_tags = {
+            1: tag_corners_from_pose(0.38, 0.0, 0.0, 0.08, -0.21),
+            3: tag_corners_from_pose(0.0, -0.38, 0.0, 0.08, -0.21),
+            4: tag_corners_from_pose(0.0, 0.42, math.radians(55.0), 0.08, -0.21),
+        }
+        cam_pos = np.array([0.45, -0.35, 0.85], dtype=np.float64)
+
+        builder = StaticMapBuilder(
+            cal.camera_matrix, cal.dist_coeffs, fixed_tag_size_m=0.08, water_z_m=0.0, floor_z_m=-0.21
+        )
+        for k, tgt in enumerate([(0.16, -0.16, -0.21), (0.14, -0.18, -0.21), (0.18, -0.14, -0.21)]):
+            rv, tv = _camera_look_at(cam_pos, tgt)
+            obs_13 = {
+                tid: cv2.projectPoints(gt_tags[tid], rv, tv, cal.camera_matrix, cal.dist_coeffs)[0].reshape(4, 2)
+                for tid in (1, 3)
+            }
+            builder.add_frame(ScanFrame(pan_deg=85.0 + k, tilt_deg=88.0, tag_corners=obs_13))
+        frozen = builder.build()
+        self.assertIsNotNone(frozen)
+        assert frozen is not None
+        self.assertEqual(sorted(frozen.mapped_ids), [1, 3])
+
+        # Compute exact world transform of Tag 4 in frozen's aligned coordinate frame (since 1 & 3 stayed centered around origin,
+        # ground-truth in camera frame matches frozen up to any small IPPE estimation error -> use frozen mount + camera extrinsics)
+        mount_before = frozen.mount_center.copy()
+        w1_before = frozen.world_tags[1].copy()
+        w3_before = frozen.world_tags[3].copy()
+
+        # Shift Tag 4's camera observations so they are projected consistently from frozen's aligned world axes:
+        # Compare aligned camera position against original cam_pos (both share the exact (1,3) world coords up to ~1-2mm).
+        exp_frames: list[ScanFrame] = []
+        for k, tgt in enumerate([(0.0, 0.02, -0.21), (0.04, 0.0, -0.21), (-0.04, 0.04, -0.21)]):
+            rv, tv = _camera_look_at(cam_pos, tgt)
+            obs_34 = {}
+            for tid in (3, 4):
+                uv = cv2.projectPoints(gt_tags[tid], rv, tv, cal.camera_matrix, cal.dist_coeffs)[0].reshape(4, 2)
+                self.assertTrue(np.all((uv[:, 0] >= 5) & (uv[:, 0] <= 635) & (uv[:, 1] >= 5) & (uv[:, 1] <= 475)))
+                obs_34[tid] = uv
+            exp_frames.append(ScanFrame(pan_deg=95.0 + k, tilt_deg=92.0, tag_corners=obs_34))
+
+        expanded = expand_frozen_map_with_covisible_tag(
+            frozen, 4, exp_frames, cal.camera_matrix, cal.dist_coeffs, fixed_tag_size_m=0.08, floor_z_m=-0.21
+        )
+        self.assertIsNotNone(expanded)
+        assert expanded is not None
+        self.assertEqual(sorted(expanded.mapped_ids), [1, 3, 4])
+        self.assertTrue(np.allclose(expanded.mount_center, mount_before, atol=0.0, rtol=0.0))
+        self.assertTrue(np.allclose(expanded.world_tags[1], w1_before, atol=0.0, rtol=0.0))
+        self.assertTrue(np.allclose(expanded.world_tags[3], w3_before, atol=0.0, rtol=0.0))
+        self.assertIn((3, 4), expanded.co_visible_edges)
+        self.assertLess(math.hypot(expanded.tag_centers_xy[4][0] - 0.0, expanded.tag_centers_xy[4][1] - 0.42), 0.025)
+
 
 if __name__ == "__main__":
     unittest.main()

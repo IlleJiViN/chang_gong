@@ -91,6 +91,55 @@ class ScanFrame:
 
 
 @dataclass(frozen=True)
+class PairMeasurement:
+    tag_i: int
+    tag_j: int
+    dx: float
+    dy: float
+    dyaw: float
+    dist_m: float
+    ct_i: np.ndarray
+    ct_j: np.ndarray
+    score: float
+
+
+def compute_map_pair_distances(world_tags: dict[int, np.ndarray]) -> dict[str, float]:
+    """Return pairwise 2D center distances (m) keyed as 'i-j' for i < j."""
+    tids = sorted(world_tags.keys())
+    centers = {tid: np.asarray(world_tags[tid], dtype=np.float64).mean(axis=0)[:2] for tid in tids}
+    out: dict[str, float] = {}
+    for ia in range(len(tids)):
+        for ib in range(ia + 1, len(tids)):
+            ta, tb = tids[ia], tids[ib]
+            out[f"{ta}-{tb}"] = round(float(np.linalg.norm(centers[tb] - centers[ta])), 4)
+    return out
+
+
+def check_frozen_map_distance_consistency(
+    frozen_world_tags: dict[int, np.ndarray],
+    measured_pairs: dict[tuple[int, int], PairMeasurement],
+    *,
+    tol_m: float = 0.055,
+) -> tuple[bool, float, dict[str, float]]:
+    """Compare live measured pairwise tag distances against a candidate or frozen tag map."""
+    pair_diffs: dict[str, float] = {}
+    max_err = 0.0
+    for (ti, tj), pm in sorted(measured_pairs.items()):
+        if ti not in frozen_world_tags or tj not in frozen_world_tags:
+            continue
+        ci = np.asarray(frozen_world_tags[ti], dtype=np.float64).mean(axis=0)[:2]
+        cj = np.asarray(frozen_world_tags[tj], dtype=np.float64).mean(axis=0)[:2]
+        d_map = float(np.linalg.norm(cj - ci))
+        err = abs(float(pm.dist_m) - d_map)
+        pair_diffs[f"{ti}-{tj}"] = round(err, 4)
+        if err > max_err:
+            max_err = err
+    if not pair_diffs:
+        return True, 0.0, {}
+    return max_err <= float(tol_m), float(max_err), pair_diffs
+
+
+@dataclass(frozen=True)
 class ServoKinematics:
     """Calibrated pan-on-base / tilt-on-camera SO(3) gimbal model."""
 
@@ -244,6 +293,9 @@ class FrozenStaticMap:
     isolated_registered_ids: tuple[int, ...] = ()
     frame_size_px: tuple[int, int] | None = None
 
+    def pair_distances_m(self) -> dict[str, float]:
+        return compute_map_pair_distances(self.world_tags)
+
     def to_dict(self) -> dict[str, object]:
         sk = None
         if self.servo_kinematics is not None:
@@ -358,15 +410,569 @@ class _FrameRecord:
     key: tuple[int, ...] = field(default_factory=tuple)
 
 
+_CARDINAL_DIRS: dict[int, tuple[float, float]] = {
+    1: (1.0, 0.0),   # East (+X)
+    2: (-1.0, 0.0),  # West (-X)
+    3: (0.0, -1.0),  # South (-Y)
+    4: (0.0, 1.0),   # North (+Y)
+}
+
+
+def _tag_se2_from_corners(corners: np.ndarray) -> tuple[float, float, float]:
+    pts = np.asarray(corners, dtype=np.float64).reshape(4, 3)
+    ctr = pts.mean(axis=0)
+    obs_x = 0.5 * ((pts[1] - pts[0]) + (pts[2] - pts[3]))
+    yaw = math.atan2(float(obs_x[1]), float(obs_x[0]))
+    return float(ctr[0]), float(ctr[1]), yaw
+
+
+def _solve_single_tag_pnp_raw(
+    camera_matrix: np.ndarray,
+    dist_coeffs: np.ndarray,
+    obs_px: np.ndarray,
+    local_tag_pts: np.ndarray,
+) -> _SolvedTagView | None:
+    pts_px = np.asarray(obs_px, dtype=np.float64).reshape(4, 2)
+    if not np.isfinite(pts_px).all():
+        return None
+    try:
+        ok, rvecs, tvecs, _ = cv2.solvePnPGeneric(
+            local_tag_pts,
+            pts_px,
+            camera_matrix,
+            dist_coeffs,
+            flags=cv2.SOLVEPNP_IPPE_SQUARE,
+        )
+        undist = cv2.undistortPoints(pts_px.reshape(-1, 1, 2), camera_matrix, dist_coeffs).reshape(4, 2)
+    except cv2.error:
+        return None
+    if not ok or not rvecs:
+        return None
+
+    c_rays = np.column_stack((undist, np.ones(4, dtype=np.float64)))
+    c_unit = c_rays / np.linalg.norm(c_rays, axis=1, keepdims=True)
+
+    valid_cands: list[tuple[np.ndarray, np.ndarray, np.ndarray, float]] = []
+    for rv, tv in zip(rvecs, tvecs):
+        r_ct, _ = cv2.Rodrigues(rv)
+        t_ct = tv.reshape(3)
+        if not np.isfinite(r_ct).all() or not np.isfinite(t_ct).all():
+            continue
+        if ((local_tag_pts @ r_ct.T + t_ct)[:, 2] <= 0.05).any():
+            continue
+        c_t = -r_ct.T @ t_ct
+        if c_t[2] <= 0.05:
+            continue
+        proj, _ = cv2.projectPoints(local_tag_pts, rv, tv, camera_matrix, dist_coeffs)
+        diff = proj.reshape(4, 2) - pts_px
+        rms = float(np.sqrt(np.mean(np.sum(diff ** 2, axis=1))))
+        if rms <= 12.0:
+            valid_cands.append((r_ct, t_ct, c_t, rms))
+    if not valid_cands:
+        return None
+    valid_cands.sort(key=lambda item: item[3])
+    r0, t0, c0, rms0 = valid_cands[0]
+    return _SolvedTagView(
+        r_c_t=r0,
+        t_c_t=t0,
+        c_t=c0,
+        obs_px=pts_px.copy(),
+        c_unit=c_unit,
+        rms_px=rms0,
+        candidates=tuple(valid_cands[:2]),
+    )
+
+
+def _match_covisible_pair(i: int, j: int, vi: _SolvedTagView, vj: _SolvedTagView, *, min_dist_m: float = 0.0, max_dist_m: float = 1e6) -> PairMeasurement | None:
+    cands_i = vi.candidates or ((vi.r_c_t, vi.t_c_t, vi.c_t, vi.rms_px),)
+    cands_j = vj.candidates or ((vj.r_c_t, vj.t_c_t, vj.c_t, vj.rms_px),)
+    best_pair: PairMeasurement | None = None
+    for r_ci, t_ci, ct_i, rms_i in cands_i:
+        for r_cj, t_cj, ct_j, rms_j in cands_j:
+            r_ij = r_ci.T @ r_cj
+            t_ij = r_ci.T @ (t_cj - t_ci)
+            rzz = float(r_ij[2, 2])
+            dz = abs(float(t_ij[2]))
+            if rzz < 0.85 or dz > 0.15:
+                continue
+            dx, dy = float(t_ij[0]), float(t_ij[1])
+            dist_m = math.hypot(dx, dy)
+            if dist_m < min_dist_m or dist_m > max_dist_m:
+                continue
+            score = (1.0 - rzz) * 5.0 + dz + 0.01 * (rms_i + rms_j)
+            dyaw = math.atan2(float(r_ij[1, 0]), float(r_ij[0, 0]))
+            if best_pair is None or score < best_pair.score:
+                best_pair = PairMeasurement(
+                    tag_i=i,
+                    tag_j=j,
+                    dx=dx,
+                    dy=dy,
+                    dyaw=dyaw,
+                    dist_m=dist_m,
+                    ct_i=ct_i,
+                    ct_j=ct_j,
+                    score=score,
+                )
+    return best_pair
+
+
+def measure_covisible_pairs(
+    camera_matrix: np.ndarray,
+    dist_coeffs: np.ndarray,
+    tag_corners: dict[int, np.ndarray],
+    fixed_tag_size_m: float,
+    *,
+    ids: list[int] | tuple[int, ...] | None = None,
+    max_pair_dist_m: float = 1.45,
+) -> tuple[dict[int, _SolvedTagView], dict[tuple[int, int], PairMeasurement]]:
+    """Solve single-tag IPPE poses and return disambiguated coplanar relative pair distances."""
+    half = float(fixed_tag_size_m) * 0.5
+    local_pts = np.array(
+        [[-half, half, 0.0], [half, half, 0.0], [half, -half, 0.0], [-half, -half, 0.0]],
+        dtype=np.float64,
+    )
+    k_mat = np.asarray(camera_matrix, dtype=np.float64).reshape(3, 3)
+    d_vec = np.asarray(dist_coeffs, dtype=np.float64).reshape(-1)
+    cand_ids = sorted(int(t) for t in (ids if ids is not None else tag_corners.keys()) if int(t) in tag_corners)
+    views: dict[int, _SolvedTagView] = {}
+    for tid in cand_ids:
+        solved = _solve_single_tag_pnp_raw(k_mat, d_vec, tag_corners[tid], local_pts)
+        if solved is not None:
+            views[tid] = solved
+    solved_ids = sorted(views.keys())
+    pairs: dict[tuple[int, int], PairMeasurement] = {}
+    for idx_a in range(len(solved_ids)):
+        for idx_b in range(idx_a + 1, len(solved_ids)):
+            ti, tj = solved_ids[idx_a], solved_ids[idx_b]
+            pm = _match_covisible_pair(ti, tj, views[ti], views[tj], min_dist_m=0.06, max_dist_m=max_pair_dist_m)
+            if pm is not None:
+                pairs[(ti, tj)] = pm
+    return views, pairs
+
+
+def _build_se2_adjacency(
+    edges: dict[tuple[int, int], tuple[float, float, float, int]],
+) -> dict[int, list[tuple[int, float, float, float, int]]]:
+    adj: dict[int, list[tuple[int, float, float, float, int]]] = {}
+    for (i, j), (dx_m, dy_m, dyaw_m, w) in edges.items():
+        adj.setdefault(i, []).append((j, dx_m, dy_m, dyaw_m, w))
+        c, s = math.cos(-dyaw_m), math.sin(-dyaw_m)
+        rx = -(c * dx_m - s * dy_m)
+        ry = -(s * dx_m + c * dy_m)
+        adj.setdefault(j, []).append((i, rx, ry, _wrap_rad(-dyaw_m), w))
+    return adj
+
+
+def _bfs_place_tags(
+    adj: dict[int, list[tuple[int, float, float, float, int]]],
+    seed: int,
+    seed_pose: tuple[float, float, float],
+) -> dict[int, tuple[float, float, float]]:
+    poses: dict[int, tuple[float, float, float]] = {seed: seed_pose}
+    queue: deque[int] = deque([seed])
+    while queue:
+        u = queue.popleft()
+        xu, yu, yaw_u = poses[u]
+        cu, su = math.cos(yaw_u), math.sin(yaw_u)
+        for v, dx, dy, dyaw, _w in sorted(adj.get(u, []), key=lambda item: (-item[4], item[0])):
+            if v in poses:
+                continue
+            xv = xu + (cu * dx - su * dy)
+            yv = yu + (su * dx + cu * dy)
+            poses[v] = (xv, yv, _wrap_rad(yaw_u + dyaw))
+            queue.append(v)
+    return poses
+
+
+def _canonical_se2_align_cardinal(
+    tags_map: dict[int, np.ndarray],
+    cam_center: np.ndarray,
+    *,
+    floor_z_m: float,
+    tank_radius_m: float = 0.60,
+    nominal_anchor_radius_m: float = 0.5203,
+) -> tuple[dict[int, np.ndarray], dict[int, tuple[float, float]], np.ndarray]:
+    centers_xy: dict[int, np.ndarray] = {tid: pts.mean(axis=0)[:2] for tid, pts in tags_map.items()}
+    cardinal_centers = {tid: centers_xy[tid] for tid in sorted(tags_map.keys()) if tid in _CARDINAL_DIRS}
+    alpha = 0.0
+    origin_xy = np.zeros(2, dtype=np.float64)
+
+    if len(cardinal_centers) >= 2:
+        if (1 in cardinal_centers and 2 in cardinal_centers) and (3 in cardinal_centers and 4 in cardinal_centers):
+            origin_xy = 0.5 * (
+                0.5 * (cardinal_centers[1] + cardinal_centers[2])
+                + 0.5 * (cardinal_centers[3] + cardinal_centers[4])
+            )
+        elif 1 in cardinal_centers and 2 in cardinal_centers:
+            origin_xy = 0.5 * (cardinal_centers[1] + cardinal_centers[2])
+        elif 3 in cardinal_centers and 4 in cardinal_centers:
+            origin_xy = 0.5 * (cardinal_centers[3] + cardinal_centers[4])
+        else:
+            origin_xy = np.mean(np.vstack(list(cardinal_centers.values())), axis=0)
+
+        sin_sum = 0.0
+        cos_sum = 0.0
+        if (1 in cardinal_centers and 2 in cardinal_centers) or (3 in cardinal_centers and 4 in cardinal_centers):
+            for tid, p_xy in cardinal_centers.items():
+                q = p_xy - origin_xy
+                d = _CARDINAL_DIRS[tid]
+                sin_sum += float(q[0] * d[1] - q[1] * d[0])
+                cos_sum += float(q[0] * d[0] + q[1] * d[1])
+            if math.hypot(sin_sum, cos_sum) > 1e-6:
+                alpha = math.atan2(sin_sum, cos_sum)
+        else:
+            cids = sorted(cardinal_centers.keys())
+            r_estimates: list[float] = []
+            for ia in range(len(cids)):
+                for ib in range(ia + 1, len(cids)):
+                    ta, tb = cids[ia], cids[ib]
+                    q = cardinal_centers[tb] - cardinal_centers[ta]
+                    da = _CARDINAL_DIRS[ta]
+                    db = _CARDINAL_DIRS[tb]
+                    d = (db[0] - da[0], db[1] - da[1])
+                    d_meas = float(np.linalg.norm(q))
+                    dir_norm = math.hypot(d[0], d[1])
+                    if dir_norm > 1e-6 and d_meas > 0.05:
+                        r_estimates.append(d_meas / dir_norm)
+                    sin_sum += float(q[0] * d[1] - q[1] * d[0])
+                    cos_sum += float(q[0] * d[0] + q[1] * d[1])
+            if math.hypot(sin_sum, cos_sum) > 1e-6:
+                alpha = math.atan2(sin_sum, cos_sum)
+            eff_radius = (
+                float(np.clip(np.median(r_estimates), 0.12, tank_radius_m))
+                if r_estimates
+                else nominal_anchor_radius_m
+            )
+            rz_tmp = _rot_z(alpha)[:2, :2]
+            offsets = [
+                rz_tmp @ p_xy - eff_radius * np.array(_CARDINAL_DIRS[tid], dtype=np.float64)
+                for tid, p_xy in cardinal_centers.items()
+            ]
+            mean_offset = np.mean(np.vstack(offsets), axis=0)
+            origin_xy = rz_tmp.T @ mean_offset
+
+    rz_align = _rot_z(alpha)
+    origin_3d = np.array([float(origin_xy[0]), float(origin_xy[1]), 0.0], dtype=np.float64)
+    aligned_tags: dict[int, np.ndarray] = {}
+    aligned_centers_xy: dict[int, tuple[float, float]] = {}
+    for tid in sorted(tags_map.keys()):
+        pts_al = (tags_map[tid] - origin_3d) @ rz_align.T
+        pts_al[:, 2] = floor_z_m
+        aligned_tags[tid] = pts_al
+        ctr = pts_al.mean(axis=0)
+        aligned_centers_xy[tid] = (round(float(ctr[0]), 4), round(float(ctr[1]), 4))
+    mount_al = (cam_center - origin_3d) @ rz_align.T
+    return aligned_tags, aligned_centers_xy, mount_al
+
+
+def _refine_tag_se2_lm(
+    init_pose: tuple[float, float, float],
+    obs_frames: list[tuple[np.ndarray, np.ndarray]],
+    mount_center: np.ndarray,
+    camera_matrix: np.ndarray,
+    dist_coeffs: np.ndarray,
+    *,
+    tag_size_m: float,
+    floor_z_m: float,
+    max_rms_px: float = 12.0,
+) -> np.ndarray | None:
+    params = np.array(init_pose, dtype=np.float64)
+
+    def _eval_res(p: np.ndarray) -> np.ndarray:
+        pts = tag_corners_from_pose(float(p[0]), float(p[1]), float(p[2]), tag_size_m, floor_z_m)
+        out: list[np.ndarray] = []
+        for wfc_k, px_k in obs_frames[:10]:
+            rot = wfc_k.T
+            trans = -rot @ mount_center
+            rv, _ = cv2.Rodrigues(rot)
+            proj, _ = cv2.projectPoints(pts, rv, trans, camera_matrix, dist_coeffs)
+            out.append((proj.reshape(4, 2) - px_k).reshape(-1))
+        return np.concatenate(out)
+
+    r_cur = _eval_res(params)
+    cost_cur = float(np.dot(r_cur, r_cur))
+    lam = 1e-2
+    eps = 1e-5
+    for _ in range(10):
+        jac = np.empty((len(r_cur), 3), dtype=np.float64)
+        for j in range(3):
+            p_p = params.copy()
+            p_p[j] += eps
+            jac[:, j] = (_eval_res(p_p) - r_cur) / eps
+        jtj = jac.T @ jac
+        jtr = jac.T @ r_cur
+        diag = np.maximum(np.diag(jtj), 1e-6)
+        accepted = False
+        for _try in range(4):
+            try:
+                step = -np.linalg.solve(jtj + lam * np.diag(diag), jtr)
+            except np.linalg.LinAlgError:
+                lam *= 10.0
+                continue
+            cand = params + step
+            r_c = _eval_res(cand)
+            c_c = float(np.dot(r_c, r_c))
+            if c_c < cost_cur:
+                params, r_cur, cost_cur = cand, r_c, c_c
+                lam = max(1e-6, lam * 0.3)
+                accepted = True
+                break
+            lam *= 5.0
+        if not accepted or float(np.linalg.norm(jtr)) < 1e-5:
+            break
+
+    rms = float(np.sqrt(np.mean(np.sum(r_cur.reshape(-1, 2) ** 2, axis=1))))
+    if not math.isfinite(rms) or rms > max_rms_px:
+        return None
+    return tag_corners_from_pose(float(params[0]), float(params[1]), float(params[2]), tag_size_m, floor_z_m)
+
+
+def solve_layout_free_multitag_frame(
+    camera_matrix: np.ndarray,
+    dist_coeffs: np.ndarray,
+    tag_corners: dict[int, np.ndarray],
+    ids: list[int],
+    *,
+    fixed_tag_size_m: float,
+    floor_z_m: float,
+    water_z_m: float,
+    tank_radius_m: float = 0.60,
+    nominal_anchor_radius_m: float = 0.5203,
+    max_reprojection_error_px: float = 15.0,
+    existing_learned_tags: dict[int, np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray, float, dict[int, np.ndarray], dict[tuple[int, int], PairMeasurement]] | None:
+    """Solve camera pose and tag coordinates directly from co-visible IPPE 3D distances without assuming fixed placements."""
+    k_mat = np.asarray(camera_matrix, dtype=np.float64).reshape(3, 3)
+    d_vec = np.asarray(dist_coeffs, dtype=np.float64).reshape(-1)
+    views, pairs = measure_covisible_pairs(
+        k_mat,
+        d_vec,
+        tag_corners,
+        fixed_tag_size_m,
+        ids=ids,
+        max_pair_dist_m=2.2 * float(tank_radius_m) + 0.25,
+    )
+    if not pairs:
+        return None
+
+    edges = {key: (pm.dx, pm.dy, pm.dyaw, 1) for key, pm in pairs.items()}
+    adj = _build_se2_adjacency(edges)
+    if not adj:
+        return None
+
+    use_existing = False
+    if existing_learned_tags:
+        overlap = sorted(set(adj.keys()) & set(existing_learned_tags.keys()))
+        if overlap:
+            consistent, _, _ = check_frozen_map_distance_consistency(existing_learned_tags, pairs, tol_m=0.055)
+            use_existing = consistent
+
+    if use_existing and existing_learned_tags is not None:
+        seed = max(
+            (set(adj.keys()) & set(existing_learned_tags.keys())),
+            key=lambda tid: (len(adj[tid]), -tid),
+        )
+        poses = _bfs_place_tags(adj, seed, _tag_se2_from_corners(existing_learned_tags[seed]))
+        aligned_tags = {
+            tid: (
+                existing_learned_tags[tid].copy()
+                if tid in existing_learned_tags
+                else tag_corners_from_pose(*pose, fixed_tag_size_m, floor_z_m)
+            )
+            for tid, pose in sorted(poses.items())
+        }
+    else:
+        seed = max(adj.keys(), key=lambda tid: (len(adj[tid]), -tid))
+        poses = _bfs_place_tags(adj, seed, (0.0, 0.0, 0.0))
+        if len(poses) < 2:
+            return None
+        c_samples: list[np.ndarray] = []
+        for tid, (x, y, yaw) in poses.items():
+            if tid in views:
+                p_tag = np.array([x, y, floor_z_m], dtype=np.float64)
+                c_samples.append(p_tag + _rot_z(yaw) @ views[tid].c_t)
+        c_seed = np.median(np.vstack(c_samples), axis=0) if c_samples else np.array([0.0, 0.0, 0.75], dtype=np.float64)
+        raw_tags = {
+            tid: tag_corners_from_pose(px, py, pyaw, fixed_tag_size_m, floor_z_m)
+            for tid, (px, py, pyaw) in poses.items()
+        }
+        aligned_tags, _, _ = _canonical_se2_align_cardinal(
+            raw_tags,
+            c_seed,
+            floor_z_m=floor_z_m,
+            tank_radius_m=tank_radius_m,
+            nominal_anchor_radius_m=nominal_anchor_radius_m,
+        )
+
+    conn_ids = sorted(aligned_tags.keys())
+    if len(conn_ids) < 2:
+        return None
+    pts_all = np.vstack([aligned_tags[tid] for tid in conn_ids])
+    pxs_all = np.vstack([views[tid].obs_px for tid in conn_ids])
+    try:
+        _, rotations, translations, _ = cv2.solvePnPGeneric(
+            pts_all, pxs_all, k_mat, d_vec, flags=cv2.SOLVEPNP_SQPNP
+        )
+    except cv2.error:
+        return None
+
+    best: tuple[float, np.ndarray, np.ndarray] | None = None
+    for rv, tv in zip(rotations, translations):
+        rot, _ = cv2.Rodrigues(rv)
+        trans = tv.reshape(3)
+        if not np.isfinite(rot).all() or not np.isfinite(trans).all():
+            continue
+        if ((pts_all @ rot.T + trans)[:, 2] <= 0.0).any():
+            continue
+        cam_center = -rot.T @ trans
+        if cam_center[2] <= float(water_z_m):
+            continue
+        proj, _ = cv2.projectPoints(pts_all, rv, tv, k_mat, d_vec)
+        diff = proj.reshape(-1, 2) - pxs_all
+        rms = float(np.sqrt(np.mean(np.sum(diff ** 2, axis=1))))
+        if rms <= float(max_reprojection_error_px):
+            if best is None or rms < best[0]:
+                best = (rms, rot.T, cam_center)
+    if best is None:
+        return None
+    return best[1], best[2], best[0], aligned_tags, pairs
+
+
+def expand_frozen_map_with_covisible_tag(
+    frozen: FrozenStaticMap,
+    new_tid: int,
+    frames: list[ScanFrame],
+    camera_matrix: np.ndarray,
+    dist_coeffs: np.ndarray,
+    *,
+    fixed_tag_size_m: float,
+    floor_z_m: float,
+    tank_radius_m: float = 0.60,
+) -> FrozenStaticMap | None:
+    """Register an unseen floor tag observed alongside frozen anchors without moving frozen anchors or mount center."""
+    if new_tid in frozen.world_tags or not frames:
+        return None
+    k_mat = np.asarray(camera_matrix, dtype=np.float64).reshape(3, 3)
+    d_vec = np.asarray(dist_coeffs, dtype=np.float64).reshape(-1)
+
+    est_poses: list[tuple[float, float, float]] = []
+    obs_frames: list[tuple[np.ndarray, np.ndarray]] = []
+    new_edges: set[tuple[int, int]] = set(frozen.co_visible_edges)
+
+    for frame in frames:
+        if new_tid not in frame.tag_corners:
+            continue
+        ref_ids = sorted(tid for tid in frozen.world_tags if tid in frame.tag_corners)
+        if not ref_ids:
+            continue
+        views, pairs = measure_covisible_pairs(
+            k_mat,
+            d_vec,
+            frame.tag_corners,
+            fixed_tag_size_m,
+            ids=[*ref_ids, new_tid],
+            max_pair_dist_m=2.2 * float(tank_radius_m) + 0.25,
+        )
+        if new_tid not in views:
+            continue
+        used_refs = [tid for tid in ref_ids if tid in views]
+        if not used_refs:
+            continue
+
+        pts_ref = np.vstack([frozen.world_tags[tid] for tid in used_refs])
+        rays_ref = np.vstack([views[tid].c_unit for tid in used_refs])
+        wfc_k = wahba_rotation(frozen.mount_center, pts_ref, rays_ref)
+        if wfc_k is None:
+            continue
+
+        frame_poses: list[tuple[float, float, float]] = []
+        for ref_id in used_refs:
+            pair_key = (min(ref_id, new_tid), max(ref_id, new_tid))
+            pm = pairs.get(pair_key)
+            if pm is None:
+                continue
+            rx, ry, ryaw = _tag_se2_from_corners(frozen.world_tags[ref_id])
+            if ref_id < new_tid:
+                dx, dy, dyaw = pm.dx, pm.dy, pm.dyaw
+            else:
+                c_inv, s_inv = math.cos(-pm.dyaw), math.sin(-pm.dyaw)
+                dx = -(c_inv * pm.dx - s_inv * pm.dy)
+                dy = -(s_inv * pm.dx + c_inv * pm.dy)
+                dyaw = _wrap_rad(-pm.dyaw)
+            cr, sr = math.cos(ryaw), math.sin(ryaw)
+            nx = rx + (cr * dx - sr * dy)
+            ny = ry + (sr * dx + cr * dy)
+            nyaw = _wrap_rad(ryaw + dyaw)
+            if math.hypot(nx, ny) <= float(tank_radius_m) + 0.25:
+                frame_poses.append((nx, ny, nyaw))
+                new_edges.add(pair_key)
+        if not frame_poses:
+            continue
+        est_poses.append((
+            float(np.median([p[0] for p in frame_poses])),
+            float(np.median([p[1] for p in frame_poses])),
+            _circular_median_rad([p[2] for p in frame_poses]),
+        ))
+        obs_frames.append((wfc_k, views[new_tid].obs_px))
+
+    if len(est_poses) < 2:
+        return None
+
+    # Distance-consistency MAD filter across frames
+    if len(est_poses) >= 4:
+        med_xy = np.array([np.median([p[0] for p in est_poses]), np.median([p[1] for p in est_poses])], dtype=np.float64)
+        dists = [math.hypot(p[0] - med_xy[0], p[1] - med_xy[1]) for p in est_poses]
+        mad = float(np.median(dists))
+        thresh = max(0.04, 2.5 * 1.4826 * mad)
+        inliers = [p for p, d in zip(est_poses, dists) if d <= thresh]
+        if len(inliers) >= 2:
+            est_poses = inliers
+
+    init_pose = (
+        float(np.median([p[0] for p in est_poses])),
+        float(np.median([p[1] for p in est_poses])),
+        _circular_median_rad([p[2] for p in est_poses]),
+    )
+    refined_pts = _refine_tag_se2_lm(
+        init_pose,
+        obs_frames,
+        frozen.mount_center,
+        k_mat,
+        d_vec,
+        tag_size_m=fixed_tag_size_m,
+        floor_z_m=floor_z_m,
+        max_rms_px=10.0,
+    )
+    if refined_pts is None:
+        return None
+    ctr = refined_pts.mean(axis=0)
+    if math.hypot(float(ctr[0]), float(ctr[1])) > float(tank_radius_m) + 0.25:
+        return None
+
+    new_tags = {tid: pts.copy() for tid, pts in frozen.world_tags.items()}
+    new_tags[int(new_tid)] = refined_pts
+    new_centers = dict(frozen.tag_centers_xy)
+    new_centers[int(new_tid)] = (round(float(ctr[0]), 4), round(float(ctr[1]), 4))
+    new_iso = tuple(tid for tid in frozen.isolated_registered_ids if tid != int(new_tid))
+    return FrozenStaticMap(
+        world_tags=new_tags,
+        tag_centers_xy=new_centers,
+        mount_center=frozen.mount_center.copy(),
+        servo_kinematics=frozen.servo_kinematics,
+        target_xy=frozen.target_xy,
+        rms_px=frozen.rms_px,
+        mapped_ids=sorted(new_tags.keys()),
+        co_visible_edges=sorted(new_edges),
+        isolated_registered_ids=new_iso,
+        frame_count=frozen.frame_count + len(obs_frames),
+        frame_size_px=frozen.frame_size_px,
+    )
+
+
 class StaticMapBuilder:
     """Collect calm-water multi-view frames, build AprilTag Pose-Graph, and solve Fixed-Mount BA."""
 
-    _CARDINAL_DIRS: dict[int, tuple[float, float]] = {
-        1: (1.0, 0.0),   # East (+X)
-        2: (-1.0, 0.0),  # West (-X)
-        3: (0.0, -1.0),  # South (-Y)
-        4: (0.0, 1.0),   # North (+Y)
-    }
+    _CARDINAL_DIRS: dict[int, tuple[float, float]] = _CARDINAL_DIRS
 
     def __init__(
         self,
@@ -405,6 +1011,7 @@ class StaticMapBuilder:
         seen_ids: set[int] = set()
         edges: set[tuple[int, int]] = set()
         covis_frames = 0
+        pair_dists: dict[tuple[int, int], list[float]] = {}
         for rec in self._frames:
             tids = sorted(rec.views.keys())
             seen_ids.update(tids)
@@ -412,64 +1019,26 @@ class StaticMapBuilder:
                 covis_frames += 1
                 for idx_a in range(len(tids)):
                     for idx_b in range(idx_a + 1, len(tids)):
-                        edges.add((tids[idx_a], tids[idx_b]))
+                        i, j = tids[idx_a], tids[idx_b]
+                        edges.add((i, j))
+                        pm = _match_covisible_pair(i, j, rec.views[i], rec.views[j])
+                        if pm is not None:
+                            pair_dists.setdefault((i, j), []).append(pm.dist_m)
+        pair_distances_m = {
+            f"{i}-{j}": round(float(np.median(ds)), 4)
+            for (i, j), ds in sorted(pair_dists.items())
+            if ds
+        }
         return {
             "frame_count": len(self._frames),
             "covisible_frames": covis_frames,
             "seen_tag_ids": sorted(seen_ids),
             "co_visible_edges": [list(e) for e in sorted(edges)],
+            "pair_distances_m": pair_distances_m,
         }
 
     def _solve_single_tag_pnp(self, obs_px: np.ndarray) -> _SolvedTagView | None:
-        pts_px = np.asarray(obs_px, dtype=np.float64).reshape(4, 2)
-        if not np.isfinite(pts_px).all():
-            return None
-        try:
-            ok, rvecs, tvecs, _ = cv2.solvePnPGeneric(
-                self._local_tag_pts,
-                pts_px,
-                self._K,
-                self._dist,
-                flags=cv2.SOLVEPNP_IPPE_SQUARE,
-            )
-            undist = cv2.undistortPoints(pts_px.reshape(-1, 1, 2), self._K, self._dist).reshape(4, 2)
-        except cv2.error:
-            return None
-        if not ok or not rvecs:
-            return None
-
-        c_rays = np.column_stack((undist, np.ones(4, dtype=np.float64)))
-        c_unit = c_rays / np.linalg.norm(c_rays, axis=1, keepdims=True)
-
-        valid_cands: list[tuple[np.ndarray, np.ndarray, np.ndarray, float]] = []
-        for rv, tv in zip(rvecs, tvecs):
-            r_ct, _ = cv2.Rodrigues(rv)
-            t_ct = tv.reshape(3)
-            if not np.isfinite(r_ct).all() or not np.isfinite(t_ct).all():
-                continue
-            if ((self._local_tag_pts @ r_ct.T + t_ct)[:, 2] <= 0.05).any():
-                continue
-            c_t = -r_ct.T @ t_ct
-            if c_t[2] <= 0.05:
-                continue
-            proj, _ = cv2.projectPoints(self._local_tag_pts, rv, tv, self._K, self._dist)
-            diff = proj.reshape(4, 2) - pts_px
-            rms = float(np.sqrt(np.mean(np.sum(diff ** 2, axis=1))))
-            if rms <= 12.0:
-                valid_cands.append((r_ct, t_ct, c_t, rms))
-        if not valid_cands:
-            return None
-        valid_cands.sort(key=lambda item: item[3])
-        r0, t0, c0, rms0 = valid_cands[0]
-        return _SolvedTagView(
-            r_c_t=r0,
-            t_c_t=t0,
-            c_t=c0,
-            obs_px=pts_px.copy(),
-            c_unit=c_unit,
-            rms_px=rms0,
-            candidates=tuple(valid_cands[:2]),
-        )
+        return _solve_single_tag_pnp_raw(self._K, self._dist, obs_px, self._local_tag_pts)
 
     def add_frame(self, frame: ScanFrame) -> bool:
         views: dict[int, _SolvedTagView] = {}
@@ -536,67 +1105,13 @@ class StaticMapBuilder:
         tags_map: dict[int, np.ndarray],
         cam_center: np.ndarray,
     ) -> tuple[dict[int, np.ndarray], dict[int, tuple[float, float]], np.ndarray]:
-        centers_xy: dict[int, np.ndarray] = {tid: pts.mean(axis=0)[:2] for tid, pts in tags_map.items()}
-        cardinal_centers = {tid: centers_xy[tid] for tid in sorted(tags_map.keys()) if tid in self._CARDINAL_DIRS}
-        alpha = 0.0
-        origin_xy = np.zeros(2, dtype=np.float64)
-
-        if len(cardinal_centers) >= 2:
-            if (1 in cardinal_centers and 2 in cardinal_centers) and (3 in cardinal_centers and 4 in cardinal_centers):
-                origin_xy = 0.5 * (
-                    0.5 * (cardinal_centers[1] + cardinal_centers[2])
-                    + 0.5 * (cardinal_centers[3] + cardinal_centers[4])
-                )
-            elif 1 in cardinal_centers and 2 in cardinal_centers:
-                origin_xy = 0.5 * (cardinal_centers[1] + cardinal_centers[2])
-            elif 3 in cardinal_centers and 4 in cardinal_centers:
-                origin_xy = 0.5 * (cardinal_centers[3] + cardinal_centers[4])
-            else:
-                origin_xy = np.mean(np.vstack(list(cardinal_centers.values())), axis=0)
-
-            sin_sum = 0.0
-            cos_sum = 0.0
-            if (1 in cardinal_centers and 2 in cardinal_centers) or (3 in cardinal_centers and 4 in cardinal_centers):
-                for tid, p_xy in cardinal_centers.items():
-                    q = p_xy - origin_xy
-                    d = self._CARDINAL_DIRS[tid]
-                    sin_sum += float(q[0] * d[1] - q[1] * d[0])
-                    cos_sum += float(q[0] * d[0] + q[1] * d[1])
-                if math.hypot(sin_sum, cos_sum) > 1e-6:
-                    alpha = math.atan2(sin_sum, cos_sum)
-            else:
-                cids = sorted(cardinal_centers.keys())
-                for ia in range(len(cids)):
-                    for ib in range(ia + 1, len(cids)):
-                        ta, tb = cids[ia], cids[ib]
-                        q = cardinal_centers[tb] - cardinal_centers[ta]
-                        da = self._CARDINAL_DIRS[ta]
-                        db = self._CARDINAL_DIRS[tb]
-                        d = (db[0] - da[0], db[1] - da[1])
-                        sin_sum += float(q[0] * d[1] - q[1] * d[0])
-                        cos_sum += float(q[0] * d[0] + q[1] * d[1])
-                if math.hypot(sin_sum, cos_sum) > 1e-6:
-                    alpha = math.atan2(sin_sum, cos_sum)
-                rz_tmp = _rot_z(alpha)[:2, :2]
-                offsets = [
-                    rz_tmp @ p_xy - self._nominal_anchor_radius_m * np.array(self._CARDINAL_DIRS[tid], dtype=np.float64)
-                    for tid, p_xy in cardinal_centers.items()
-                ]
-                mean_offset = np.mean(np.vstack(offsets), axis=0)
-                origin_xy = rz_tmp.T @ mean_offset
-
-        rz_align = _rot_z(alpha)
-        origin_3d = np.array([float(origin_xy[0]), float(origin_xy[1]), 0.0], dtype=np.float64)
-        aligned_tags: dict[int, np.ndarray] = {}
-        aligned_centers_xy: dict[int, tuple[float, float]] = {}
-        for tid in sorted(tags_map.keys()):
-            pts_al = (tags_map[tid] - origin_3d) @ rz_align.T
-            pts_al[:, 2] = self._floor_z_m
-            aligned_tags[tid] = pts_al
-            ctr = pts_al.mean(axis=0)
-            aligned_centers_xy[tid] = (round(float(ctr[0]), 4), round(float(ctr[1]), 4))
-        mount_al = (cam_center - origin_3d) @ rz_align.T
-        return aligned_tags, aligned_centers_xy, mount_al
+        return _canonical_se2_align_cardinal(
+            tags_map,
+            cam_center,
+            floor_z_m=self._floor_z_m,
+            tank_radius_m=self._tank_radius_m,
+            nominal_anchor_radius_m=self._nominal_anchor_radius_m,
+        )
 
     def _register_isolated_tag(
         self,
@@ -635,62 +1150,21 @@ class StaticMapBuilder:
         if not obs_frames:
             return None
 
-        params = np.array(
-            [
-                float(np.median([p[0] for p in est_poses])),
-                float(np.median([p[1] for p in est_poses])),
-                _circular_median_rad([p[2] for p in est_poses]),
-            ],
-            dtype=np.float64,
+        init_pose = (
+            float(np.median([p[0] for p in est_poses])),
+            float(np.median([p[1] for p in est_poses])),
+            _circular_median_rad([p[2] for p in est_poses]),
         )
-
-        def _iso_res(p: np.ndarray) -> np.ndarray:
-            pts = tag_corners_from_pose(float(p[0]), float(p[1]), float(p[2]), self._tag_size_m, self._floor_z_m)
-            out: list[np.ndarray] = []
-            for wfc_k, px_k in obs_frames[:10]:
-                rot = wfc_k.T
-                trans = -rot @ mount_center
-                rv, _ = cv2.Rodrigues(rot)
-                proj, _ = cv2.projectPoints(pts, rv, trans, self._K, self._dist)
-                out.append((proj.reshape(4, 2) - px_k).reshape(-1))
-            return np.concatenate(out)
-
-        r_cur = _iso_res(params)
-        cost_cur = float(np.dot(r_cur, r_cur))
-        lam = 1e-2
-        eps = 1e-5
-        for _ in range(10):
-            jac = np.empty((len(r_cur), 3), dtype=np.float64)
-            for j in range(3):
-                p_p = params.copy()
-                p_p[j] += eps
-                jac[:, j] = (_iso_res(p_p) - r_cur) / eps
-            jtj = jac.T @ jac
-            jtr = jac.T @ r_cur
-            diag = np.maximum(np.diag(jtj), 1e-6)
-            accepted = False
-            for _try in range(4):
-                try:
-                    step = -np.linalg.solve(jtj + lam * np.diag(diag), jtr)
-                except np.linalg.LinAlgError:
-                    lam *= 10.0
-                    continue
-                cand = params + step
-                r_c = _iso_res(cand)
-                c_c = float(np.dot(r_c, r_c))
-                if c_c < cost_cur:
-                    params, r_cur, cost_cur = cand, r_c, c_c
-                    lam = max(1e-6, lam * 0.3)
-                    accepted = True
-                    break
-                lam *= 5.0
-            if not accepted or float(np.linalg.norm(jtr)) < 1e-5:
-                break
-
-        rms_iso = float(np.sqrt(np.mean(np.sum(r_cur.reshape(-1, 2) ** 2, axis=1))))
-        if not math.isfinite(rms_iso) or rms_iso > 12.0:
-            return None
-        return tag_corners_from_pose(float(params[0]), float(params[1]), float(params[2]), self._tag_size_m, self._floor_z_m)
+        return _refine_tag_se2_lm(
+            init_pose,
+            obs_frames,
+            mount_center,
+            self._K,
+            self._dist,
+            tag_size_m=self._tag_size_m,
+            floor_z_m=self._floor_z_m,
+            max_rms_px=12.0,
+        )
 
     def build(self) -> FrozenStaticMap | None:
         if len(self._frames) < 2:
@@ -707,61 +1181,36 @@ class StaticMapBuilder:
                 for idx_b in range(idx_a + 1, len(tids)):
                     i, j = tids[idx_a], tids[idx_b]
                     vi, vj = rec.views[i], rec.views[j]
-                    cands_i = vi.candidates or ((vi.r_c_t, vi.t_c_t, vi.c_t, vi.rms_px),)
-                    cands_j = vj.candidates or ((vj.r_c_t, vj.t_c_t, vj.c_t, vj.rms_px),)
-                    best_pair: tuple[float, float, float, float, np.ndarray, np.ndarray] | None = None
-                    for r_ci, t_ci, ct_i, rms_i in cands_i:
-                        for r_cj, t_cj, ct_j, rms_j in cands_j:
-                            # T_ij = inv(T_c_i) @ T_c_j
-                            r_ij = r_ci.T @ r_cj
-                            t_ij = r_ci.T @ (t_cj - t_ci)
-                            rzz = float(r_ij[2, 2])
-                            dz = abs(float(t_ij[2]))
-                            if rzz < 0.85 or dz > 0.15:
-                                continue
-                            score = (1.0 - rzz) * 5.0 + dz + 0.01 * (rms_i + rms_j)
-                            dx, dy = float(t_ij[0]), float(t_ij[1])
-                            dyaw = math.atan2(float(r_ij[1, 0]), float(r_ij[0, 0]))
-                            if best_pair is None or score < best_pair[0]:
-                                best_pair = (score, dx, dy, dyaw, ct_i, ct_j)
+                    best_pair = _match_covisible_pair(i, j, vi, vj)
                     if best_pair is not None:
-                        _, dx, dy, dyaw, ct_i, ct_j = best_pair
-                        pair_obs.setdefault((i, j), []).append((dx, dy, dyaw))
-                        disambig_ct.setdefault((rec_idx, i), []).append(ct_i)
-                        disambig_ct.setdefault((rec_idx, j), []).append(ct_j)
+                        pair_obs.setdefault((i, j), []).append((best_pair.dx, best_pair.dy, best_pair.dyaw))
+                        disambig_ct.setdefault((rec_idx, i), []).append(best_pair.ct_i)
+                        disambig_ct.setdefault((rec_idx, j), []).append(best_pair.ct_j)
 
         if not pair_obs:
             return None
 
-        # Build symmetric adjacency list with aggregated SE(2) edges.
-        adj: dict[int, list[tuple[int, float, float, float, int]]] = {}
+        # Build symmetric adjacency list with MAD distance-outlier filtering on aggregated SE(2) edges.
+        agg_edges: dict[tuple[int, int], tuple[float, float, float, int]] = {}
         for (i, j), vals in pair_obs.items():
-            dx_m = float(np.median([v[0] for v in vals]))
-            dy_m = float(np.median([v[1] for v in vals]))
-            dyaw_m = _circular_median_rad([v[2] for v in vals])
-            w = len(vals)
-            adj.setdefault(i, []).append((j, dx_m, dy_m, dyaw_m, w))
-            # Reverse edge: t_ji = -R(-dyaw) @ [dx, dy], dyaw_ji = -dyaw
-            c, s = math.cos(-dyaw_m), math.sin(-dyaw_m)
-            rx = -(c * dx_m - s * dy_m)
-            ry = -(s * dx_m + c * dy_m)
-            adj.setdefault(j, []).append((i, rx, ry, _wrap_rad(-dyaw_m), w))
+            use_vals = vals
+            if len(vals) >= 4:
+                dists = [math.hypot(v[0], v[1]) for v in vals]
+                d_med = float(np.median(dists))
+                mad = float(np.median([abs(d - d_med) for d in dists]))
+                tol = max(0.035, 2.5 * 1.4826 * mad)
+                inliers = [v for v, d in zip(vals, dists) if abs(d - d_med) <= tol]
+                if len(inliers) >= 2:
+                    use_vals = inliers
+            dx_m = float(np.median([v[0] for v in use_vals]))
+            dy_m = float(np.median([v[1] for v in use_vals]))
+            dyaw_m = _circular_median_rad([v[2] for v in use_vals])
+            agg_edges[(i, j)] = (dx_m, dy_m, dyaw_m, len(use_vals))
+        adj = _build_se2_adjacency(agg_edges)
 
         # Stage 3: BFS spanning tree from highest-degree seed tag.
         seed = max(adj.keys(), key=lambda tid: (len(adj[tid]), -tid))
-        init_poses: dict[int, tuple[float, float, float]] = {seed: (0.0, 0.0, 0.0)}
-        queue: deque[int] = deque([seed])
-        while queue:
-            u = queue.popleft()
-            xu, yu, yaw_u = init_poses[u]
-            cu, su = math.cos(yaw_u), math.sin(yaw_u)
-            for v, dx, dy, dyaw, _w in sorted(adj.get(u, []), key=lambda item: (-item[4], item[0])):
-                if v in init_poses:
-                    continue
-                xv = xu + (cu * dx - su * dy)
-                yv = yu + (su * dx + cu * dy)
-                init_poses[v] = (xv, yv, _wrap_rad(yaw_u + dyaw))
-                queue.append(v)
+        init_poses = _bfs_place_tags(adj, seed, (0.0, 0.0, 0.0))
 
         connected_ids = sorted(init_poses.keys())
         if len(connected_ids) < 2:

@@ -37,7 +37,16 @@ from boat_vision import (  # noqa: E402
 from detect_pink import PinkDetector, draw_box  # noqa: E402
 from detect_yolo import YoloDetector  # noqa: E402
 from laptop_demo import ROLE_LABELS, annotate_tags, build_detector  # noqa: E402
-from pose_graph import ScanFrame, StaticMapBuilder, load_frozen_map, save_frozen_map  # noqa: E402
+from pose_graph import (  # noqa: E402
+    FrozenStaticMap,
+    ScanFrame,
+    StaticMapBuilder,
+    check_frozen_map_distance_consistency,
+    expand_frozen_map_with_covisible_tag,
+    load_frozen_map,
+    measure_covisible_pairs,
+    save_frozen_map,
+)
 from session_recorder import VisionSessionRecorder  # noqa: E402
 from world_map import GlobalWorldMap  # noqa: E402
 
@@ -1414,6 +1423,12 @@ class CameraWorker:
         }
         self._world_map = GlobalWorldMap(tank_radius_m=0.60, anchor_world_xy=anchor_xy, target_static=True)
         self._map_builder: StaticMapBuilder | None = None
+        self._frozen_map: FrozenStaticMap | None = None
+        self._reloc_mismatch_streak: int = 0
+        self._reloc_last_err_m: float | None = None
+        self._pending_expansion_frames: dict[int, list[ScanFrame]] = {}
+        self._pending_expansion_last_t: dict[int, float] = {}
+        self._last_autofreeze_try_s: float = -1e9
         self._map_scan_status: dict[str, object] = {
             "state": "scanning" if scan_once else "idle",
             "frame_count": 0,
@@ -1421,6 +1436,9 @@ class CameraWorker:
             "seen_tag_ids": [],
             "co_visible_edges": [],
             "isolated_registered_ids": [],
+            "pair_distances_m": {},
+            "live_pair_distances_m": {},
+            "relocation_detected": False,
             "loaded_from_disk": False,
             "saved_path": None,
             "rms_px": None,
@@ -1560,6 +1578,11 @@ class CameraWorker:
                 saved_path_str = None
         vision.apply_frozen_map(frozen)
         self._world_map.set_frozen_static_map(frozen)
+        self._frozen_map = frozen
+        self._reloc_mismatch_streak = 0
+        self._reloc_last_err_m = None
+        self._pending_expansion_frames.clear()
+        self._pending_expansion_last_t.clear()
         self._last_cal_count = int(vision.calibration_count)
         self._force_recalibrate = False
         servo_rms = frozen.servo_kinematics.rms_deg if frozen.servo_kinematics is not None else None
@@ -1570,6 +1593,9 @@ class CameraWorker:
             "seen_tag_ids": frozen.mapped_ids,
             "co_visible_edges": [list(e) for e in frozen.co_visible_edges],
             "isolated_registered_ids": list(frozen.isolated_registered_ids),
+            "pair_distances_m": frozen.pair_distances_m(),
+            "live_pair_distances_m": dict(self._map_scan_status.get("live_pair_distances_m", {})),
+            "relocation_detected": False,
             "loaded_from_disk": False,
             "saved_path": saved_path_str,
             "rms_px": frozen.rms_px,
@@ -1793,9 +1819,13 @@ class CameraWorker:
             patrol_dwell_s = patrol_dwell_s if patrol_dwell_s is not None else 0.75
         if unfreeze_map:
             self._world_map.unfreeze_static_map()
-            if self._vision is not None:
+            if self._vision is not None and self._thread is None:
                 self._vision.unfreeze_map()
             with self._lock:
+                self._frozen_map = None
+                self._reloc_mismatch_streak = 0
+                self._pending_expansion_frames.clear()
+                self._pending_expansion_last_t.clear()
                 self._pending_unfreeze_map = True
                 self._pending_reset_builder = True
                 if start_map_scan:
@@ -1805,6 +1835,12 @@ class CameraWorker:
                         "covisible_frames": 0,
                         "seen_tag_ids": [],
                         "co_visible_edges": [],
+                        "isolated_registered_ids": [],
+                        "pair_distances_m": {},
+                        "live_pair_distances_m": {},
+                        "relocation_detected": False,
+                        "loaded_from_disk": False,
+                        "saved_path": None,
                         "rms_px": None,
                         "servo_rms_deg": None,
                         "error": None,
@@ -2191,12 +2227,17 @@ class CameraWorker:
                             expected_tag_ids=tuple(sorted(scaled.world_tags.keys())),
                             tank_radius_m=0.60,
                         )
+                        self._frozen_map = None
+                        self._reloc_mismatch_streak = 0
+                        self._pending_expansion_frames.clear()
+                        self._pending_expansion_last_t.clear()
                         self._last_cal_count = int(self._vision.calibration_count)
                         if self._autoload_frozen_map and self._frozen_map_path is not None:
                             loaded = load_frozen_map(self._frozen_map_path)
                             if loaded is not None and loaded.frame_size_px in (None, (w, h)):
                                 self._vision.apply_frozen_map(loaded)
                                 self._world_map.set_frozen_static_map(loaded)
+                                self._frozen_map = loaded
                                 self._last_cal_count = int(self._vision.calibration_count)
                                 servo_rms_d = loaded.servo_kinematics.rms_deg if loaded.servo_kinematics is not None else None
                                 self._map_scan_status = {
@@ -2206,6 +2247,9 @@ class CameraWorker:
                                     "seen_tag_ids": list(loaded.mapped_ids),
                                     "co_visible_edges": [list(e) for e in loaded.co_visible_edges],
                                     "isolated_registered_ids": list(loaded.isolated_registered_ids),
+                                    "pair_distances_m": loaded.pair_distances_m(),
+                                    "live_pair_distances_m": {},
+                                    "relocation_detected": False,
                                     "loaded_from_disk": True,
                                     "saved_path": self._frozen_map_path.name,
                                     "rms_px": loaded.rms_px,
@@ -2239,11 +2283,18 @@ class CameraWorker:
                     if req_unfreeze:
                         self._vision.unfreeze_map()
                         self._world_map.unfreeze_static_map()
+                        self._frozen_map = None
+                        self._reloc_mismatch_streak = 0
+                        self._pending_expansion_frames.clear()
+                        self._pending_expansion_last_t.clear()
                         self._last_cal_count = int(self._vision.calibration_count)
                         if not track_snap_pre.get("scan_once_enabled"):
                             self._map_scan_status = {
                                 **self._map_scan_status,
                                 "state": "idle",
+                                "pair_distances_m": {},
+                                "live_pair_distances_m": {},
+                                "relocation_detected": False,
                                 "loaded_from_disk": False,
                                 "rms_px": None,
                                 "servo_rms_deg": None,
@@ -2255,30 +2306,148 @@ class CameraWorker:
                         abs(float(track_snap_pre.get("vel_pan_dps", 0.0))) > 2.5
                         or abs(float(track_snap_pre.get("vel_tilt_dps", 0.0))) > 2.5
                     )
+                    expected_anchor_ids = self._vision._initial_calibration.world_tags.keys()
+                    visible_all_anchors = sorted(expected_anchor_ids & tag_corners.keys())
                     visible_anchor_ids = sorted(self._vision.calibration.world_tags.keys() & tag_corners.keys())
 
+                    if (
+                        len(visible_all_anchors) >= 2
+                        and bool(track_snap_pre.get("settled", True))
+                        and not servo_moving
+                    ):
+                        _, live_pairs = measure_covisible_pairs(
+                            self._vision.calibration.camera_matrix,
+                            self._vision.calibration.dist_coeffs,
+                            tag_corners,
+                            self._fixed_tag_size_m,
+                            ids=visible_all_anchors,
+                        )
+                        if live_pairs:
+                            self._map_scan_status["live_pair_distances_m"] = {
+                                f"{i}-{j}": round(pm.dist_m, 4) for (i, j), pm in sorted(live_pairs.items())
+                            }
+                        if self._vision._map_frozen and self._frozen_map is not None and live_pairs:
+                            dist_ok, max_err_m, pair_diffs = check_frozen_map_distance_consistency(
+                                self._frozen_map.world_tags,
+                                live_pairs,
+                                tol_m=0.055,
+                            )
+                            if pair_diffs:
+                                if not dist_ok:
+                                    self._reloc_mismatch_streak += 1
+                                    self._reloc_last_err_m = max_err_m
+                                    if self._reloc_mismatch_streak >= 3:
+                                        self._vision.unfreeze_map()
+                                        self._world_map.unfreeze_static_map()
+                                        self._frozen_map = None
+                                        self._reloc_mismatch_streak = 0
+                                        self._pending_expansion_frames.clear()
+                                        self._pending_expansion_last_t.clear()
+                                        self._last_cal_count = int(self._vision.calibration_count)
+                                        if self._map_builder is not None:
+                                            self._map_builder.reset()
+                                        self._bucket_last_added.clear()
+                                        if self._frozen_map_path is not None:
+                                            try:
+                                                self._frozen_map_path.unlink(missing_ok=True)
+                                            except OSError:
+                                                pass
+                                        self._map_scan_status = {
+                                            **self._map_scan_status,
+                                            "state": "collecting",
+                                            "relocation_detected": True,
+                                            "loaded_from_disk": False,
+                                            "saved_path": None,
+                                            "pair_distances_m": {},
+                                            "rms_px": None,
+                                            "servo_rms_deg": None,
+                                            "error": f"태그 배치 변경 감지 (거리 차 {max_err_m * 100:.1f}cm) — 새 실측 거리로 재정합 중",
+                                        }
+                                        visible_anchor_ids = sorted(self._vision.calibration.world_tags.keys() & tag_corners.keys())
+                                else:
+                                    self._reloc_mismatch_streak = 0
+
+                        if self._vision._map_frozen and self._frozen_map is not None and self._reloc_mismatch_streak == 0:
+                            unmapped_vis = [tid for tid in visible_all_anchors if tid not in self._frozen_map.world_tags]
+                            mapped_vis = [tid for tid in visible_all_anchors if tid in self._frozen_map.world_tags]
+                            if unmapped_vis and mapped_vis:
+                                pan_use = float(servo_pan_pre if servo_pan_pre is not None else 90.0)
+                                tilt_use = float(servo_tilt_pre if servo_tilt_pre is not None else 90.0)
+                                for new_tid in unmapped_vis:
+                                    if (t0 - self._pending_expansion_last_t.get(new_tid, -1e9)) < 0.15:
+                                        continue
+                                    self._pending_expansion_last_t[new_tid] = t0
+                                    buf = self._pending_expansion_frames.setdefault(new_tid, [])
+                                    buf.append(
+                                        ScanFrame(
+                                            pan_deg=pan_use,
+                                            tilt_deg=tilt_use,
+                                            tag_corners=dict(tag_corners),
+                                            target_px=target_px,
+                                            timestamp_s=t0,
+                                        )
+                                    )
+                                    if len(buf) > 8:
+                                        del buf[0]
+                                    if len(buf) >= 3 and self._frozen_map is not None:
+                                        expanded = expand_frozen_map_with_covisible_tag(
+                                            self._frozen_map,
+                                            new_tid,
+                                            buf,
+                                            self._vision.calibration.camera_matrix,
+                                            self._vision.calibration.dist_coeffs,
+                                            fixed_tag_size_m=self._fixed_tag_size_m,
+                                            floor_z_m=self._floor_z_m,
+                                            tank_radius_m=0.60,
+                                        )
+                                        if expanded is not None:
+                                            self._frozen_map = expanded
+                                            self._vision.apply_frozen_map(expanded)
+                                            self._world_map.set_frozen_static_map(expanded)
+                                            self._last_cal_count = int(self._vision.calibration_count)
+                                            saved_name = self._map_scan_status.get("saved_path")
+                                            if self._frozen_map_path is not None:
+                                                try:
+                                                    save_frozen_map(self._frozen_map_path, expanded)
+                                                    saved_name = self._frozen_map_path.name
+                                                except OSError:
+                                                    pass
+                                            self._map_scan_status = {
+                                                **self._map_scan_status,
+                                                "seen_tag_ids": expanded.mapped_ids,
+                                                "co_visible_edges": [list(e) for e in expanded.co_visible_edges],
+                                                "isolated_registered_ids": list(expanded.isolated_registered_ids),
+                                                "pair_distances_m": expanded.pair_distances_m(),
+                                                "saved_path": saved_name,
+                                                "error": None,
+                                            }
+                                            self._pending_expansion_frames.pop(new_tid, None)
+                                            visible_anchor_ids = sorted(self._vision.calibration.world_tags.keys() & tag_corners.keys())
+
+                    is_sweeping = bool(track_snap_pre.get("scan_once_enabled")) or bool(track_snap_pre.get("patrol_enabled"))
+                    can_collect_angles = is_sweeping or (len(visible_all_anchors) >= 2) or (servo_pan_pre is not None and servo_tilt_pre is not None)
                     if (
                         self._map_builder is not None
                         and not self._vision._map_frozen
                         and bool(track_snap_pre.get("settled", True))
                         and not servo_moving
-                        and servo_pan_pre is not None
-                        and servo_tilt_pre is not None
-                        and visible_anchor_ids
+                        and can_collect_angles
+                        and visible_all_anchors
                     ):
-                        is_sweeping = bool(track_snap_pre.get("scan_once_enabled")) or bool(track_snap_pre.get("patrol_enabled"))
+                        eff_pan = float(servo_pan_pre if servo_pan_pre is not None else 90.0)
+                        eff_tilt = float(servo_tilt_pre if servo_tilt_pre is not None else 90.0)
                         bucket_key = (
-                            round(servo_pan_pre / 3.0),
-                            round(servo_tilt_pre / 3.0),
-                            tuple(visible_anchor_ids),
+                            round(eff_pan / 3.0),
+                            round(eff_tilt / 3.0),
+                            tuple(visible_all_anchors),
                         )
                         last_b_t, last_b_cnt = self._bucket_last_added.get(bucket_key, (-1e9, 0))
                         should_add = is_sweeping or ((t0 - last_b_t) >= 0.45 and last_b_cnt < 5)
                         if should_add:
                             if self._map_builder.add_frame(
                                 ScanFrame(
-                                    pan_deg=servo_pan_pre,
-                                    tilt_deg=servo_tilt_pre,
+                                    pan_deg=eff_pan,
+                                    tilt_deg=eff_tilt,
                                     tag_corners=tag_corners,
                                     target_px=target_px,
                                     timestamp_s=t0,
@@ -2291,6 +2460,17 @@ class CameraWorker:
                                     "state": "scanning" if track_snap_pre.get("scan_once_enabled") else "collecting",
                                     **prog,
                                 }
+                                if (
+                                    not track_snap_pre.get("scan_once_enabled")
+                                    and (t0 - self._last_autofreeze_try_s) >= 2.0
+                                    and (
+                                        (int(prog["covisible_frames"]) >= 4 and len(prog["seen_tag_ids"]) >= 3)
+                                        or (int(prog["covisible_frames"]) >= 5 and len(prog["seen_tag_ids"]) >= 2)
+                                    )
+                                ):
+                                    self._last_autofreeze_try_s = t0
+                                    self._build_and_freeze_map_locked()
+                                    visible_anchor_ids = sorted(self._vision.calibration.world_tags.keys() & tag_corners.keys())
 
                     scan_seq_now = int(track_snap_pre.get("scan_completed_seq", 0))
                     scan_just_completed = scan_seq_now > self._last_scan_completed_seq
@@ -2298,6 +2478,7 @@ class CameraWorker:
                         self._last_scan_completed_seq = scan_seq_now
                     if scan_just_completed or req_freeze:
                         self._build_and_freeze_map_locked()
+                        visible_anchor_ids = sorted(self._vision.calibration.world_tags.keys() & tag_corners.keys())
 
                     servo_delta_deg = 0.0
                     if self._last_cal_servo is not None and servo_pan_pre is not None and servo_tilt_pre is not None:
