@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <title>보트 제어</title>
+</head>
+<body>
+  <h2>보트 구조</h2>
+
+  <img src="/video" width="640" border="1"><br><br>
+
+  <button onclick="startBoat()">구조 O</button>
+  <button onclick="stopBoat()">구조 X</button>
+  <span>(엔터: 구조 O)</span>
+
+  <p id="alertText" style="color:red;"></p>
+  <p id="successText" style="color:green;"></p>
+
+  <table border="1" cellpadding="4">
+    <tr><td>상태</td><td id="st">구조 X</td></tr>
+    <tr><td>ALERT</td><td id="al">없음</td></tr>
+    <tr><td>조향</td><td id="act">정지</td></tr>
+    <tr><td>보트 위치</td><td id="bpos">-</td></tr>
+    <tr><td>요구조자 위치</td><td id="tpos">-</td></tr>
+    <tr><td>보트 벡터</td><td id="bvec">-</td></tr>
+    <tr><td>목표 벡터</td><td id="tvec">-</td></tr>
+    <tr><td>거리 / 각도</td><td id="dist">-</td></tr>
+    <tr><td>ESP32</td><td id="esp">-</td></tr>
+  </table>
+
+  <script>
+    let shownAlert = false;
+    let shownSuccess = false;
+
+    function startBoat() {
+      shownSuccess = false;
+      document.getElementById("successText").innerText = "";
+      fetch("/start", { method: "POST" });
+    }
+
+    function stopBoat() {
+      fetch("/stop", { method: "POST" });
+    }
+
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Enter") {
+        startBoat();
+      }
+    });
+
+    function fmtPt(p) {
+      if (!p) return "안보임";
+      return "(" + p[0] + ", " + p[1] + ")";
+    }
+
+    function fmtVec(v) {
+      if (!v) return "-";
+      return "(" + v[0] + ", " + v[1] + ")";
+    }
+
+    function update() {
+      fetch("/status")
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          document.getElementById("st").innerText = d.state;
+          document.getElementById("act").innerText = d.action;
+          document.getElementById("bpos").innerText = fmtPt(d.boat);
+          document.getElementById("tpos").innerText = fmtPt(d.target);
+          document.getElementById("bvec").innerText = fmtVec(d.boat_vec);
+          document.getElementById("tvec").innerText = fmtVec(d.target_vec);
+          document.getElementById("dist").innerText =
+            (d.dist_px !== null ? d.dist_px + " px" : "-") +
+            " / " +
+            (d.angle_deg !== null ? d.angle_deg + " deg" : "-");
+          document.getElementById("esp").innerText = d.esp32_msg;
+
+          if (d.alert) {
+            document.getElementById("al").innerText = "ALERT (보트 + 요구조자 감지)";
+            document.getElementById("alertText").innerText = "ALERT! 보트와 요구조자가 화면에 보입니다!";
+            if (!shownAlert && d.state !== "구조 성공") {
+              shownAlert = true;
+              alert("ALERT! 보트와 요구조자 발견!");
+            }
+          } else {
+            shownAlert = false;
+            document.getElementById("al").innerText = "없음";
+            document.getElementById("alertText").innerText = "";
+          }
+
+          if (d.state === "구조 성공") {
+            document.getElementById("successText").innerText = "성공! 도착했습니다!";
+            if (!shownSuccess) {
+              shownSuccess = true;
+              alert("성공!");
+            }
+          }
+        })
+        .catch(function () {});
+    }
+
+    setInterval(update, 200);
+  </script>
+</body>
+</html>
