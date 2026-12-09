@@ -9,9 +9,10 @@
 
   <img src="/video" width="640" border="1"><br><br>
 
-  <button onclick="startBoat()">구조 O</button>
-  <button onclick="stopBoat()">구조 X</button>
-  <span>(엔터: 구조 O)</span>
+  <button onclick="this.blur(); startBoat();">구조 O</button>
+  <button onclick="this.blur(); stopBoat();">구조 X</button>
+  <span>(엔터: 구조 O / 스페이스: 정지)</span>
+  <p>키보드 수동: W/↑ 전진, S/↓ 후진, A/← 좌회전, D/→ 우회전, Space 정지</p>
 
   <p id="alertText" style="color:red;"></p>
   <p id="successText" style="color:green;"></p>
@@ -31,22 +32,103 @@
   <script>
     let shownAlert = false;
     let shownSuccess = false;
+    const pressed = {};
+    const DRIVE_KEYS = {
+      KeyW: true, ArrowUp: true,
+      KeyS: true, ArrowDown: true,
+      KeyA: true, ArrowLeft: true,
+      KeyD: true, ArrowRight: true
+    };
+
+    function getManualCmd() {
+      const fwd = Boolean(pressed.KeyW || pressed.ArrowUp);
+      const bwd = Boolean(pressed.KeyS || pressed.ArrowDown);
+      const left = Boolean(pressed.KeyA || pressed.ArrowLeft);
+      const right = Boolean(pressed.KeyD || pressed.ArrowRight);
+      const throttle_dir = (fwd && !bwd) ? 1 : (bwd && !fwd) ? -1 : 0;
+      const steering = (left && !right) ? 1.0 : (right && !left) ? -1.0 : 0.0;
+      return {
+        steering: steering,
+        throttle_dir: throttle_dir,
+        active: Boolean(fwd || bwd || left || right)
+      };
+    }
+
+    function sendManual(cmd) {
+      fetch("/manual", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(cmd)
+      }).catch(function () {});
+    }
+
+    function syncManual() {
+      sendManual(getManualCmd());
+    }
+
+    function clearManualKeys(sendStop) {
+      const wasActive = getManualCmd().active;
+      Object.keys(pressed).forEach(function (k) { delete pressed[k]; });
+      if (sendStop && wasActive) {
+        sendManual({ steering: 0.0, throttle_dir: 0, active: false });
+      }
+    }
 
     function startBoat() {
+      clearManualKeys(false);
       shownSuccess = false;
       document.getElementById("successText").innerText = "";
       fetch("/start", { method: "POST" });
     }
 
     function stopBoat() {
+      clearManualKeys(false);
       fetch("/stop", { method: "POST" });
     }
 
     document.addEventListener("keydown", function (e) {
-      if (e.key === "Enter") {
+      if (e.code === "Enter") {
+        e.preventDefault();
         startBoat();
+        return;
+      }
+      if (e.code === "Space") {
+        e.preventDefault();
+        stopBoat();
+        return;
+      }
+      if (DRIVE_KEYS[e.code]) {
+        e.preventDefault();
+        if (!pressed[e.code]) {
+          pressed[e.code] = true;
+          syncManual();
+        }
       }
     });
+
+    document.addEventListener("keyup", function (e) {
+      if (DRIVE_KEYS[e.code] && pressed[e.code]) {
+        delete pressed[e.code];
+        syncManual();
+      }
+    });
+
+    window.addEventListener("blur", function () {
+      clearManualKeys(true);
+    });
+
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) {
+        clearManualKeys(true);
+      }
+    });
+
+    setInterval(function () {
+      const cmd = getManualCmd();
+      if (cmd.active) {
+        sendManual(cmd);
+      }
+    }, 180);
 
     function fmtPt(p) {
       if (!p) return "안보임";
@@ -77,7 +159,7 @@
           if (d.alert) {
             document.getElementById("al").innerText = "ALERT (보트 + 요구조자 감지)";
             document.getElementById("alertText").innerText = "ALERT! 보트와 요구조자가 화면에 보입니다!";
-            if (!shownAlert && d.state !== "구조 성공") {
+            if (!shownAlert && d.state !== "구조 성공" && d.state !== "수동 조작") {
               shownAlert = true;
               alert("ALERT! 보트와 요구조자 발견!");
             }

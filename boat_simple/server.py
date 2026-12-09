@@ -191,6 +191,41 @@ def decide_action(
     return "직진하기", 0.0, int(throttle_pct), round(dist, 1), round(angle_deg, 1), (round(dx, 1), round(dy, 1))
 
 
+def compute_manual_command(steering: float, throttle_pct: int) -> tuple[str, float, int]:
+    """Clamp manual steering/throttle to ESP32 contract and return Korean action label."""
+    steer = max(-1.0, min(1.0, float(steering)))
+    raw_thr = int(throttle_pct)
+    if raw_thr > 0:
+        thr = max(70, min(100, raw_thr))
+    elif raw_thr < 0:
+        thr = -max(70, min(100, abs(raw_thr)))
+    else:
+        thr = 0
+
+    if thr > 0:
+        if steer > 0.2:
+            label = "수동: 전진+좌"
+        elif steer < -0.2:
+            label = "수동: 전진+우"
+        else:
+            label = "수동: 전진"
+    elif thr < 0:
+        if steer > 0.2:
+            label = "수동: 후진+좌"
+        elif steer < -0.2:
+            label = "수동: 후진+우"
+        else:
+            label = "수동: 후진"
+    else:
+        if steer > 0.2:
+            label = "수동: 좌회전"
+        elif steer < -0.2:
+            label = "수동: 우회전"
+        else:
+            label = "정지"
+    return label, steer, thr
+
+
 def rotate_frame(frame: np.ndarray, rotate_deg: int) -> np.ndarray:
     if rotate_deg == 90:
         return cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
@@ -221,11 +256,17 @@ class SimpleServerState:
             os.environ.get("BOAT_API_KEY", ""),
         )
         self.running = False
+        self.manual_active = False
+        self.manual_steer = 0.0
+        self.manual_thr = 0
+        self.manual_action = "정지"
+        self.manual_last_t = 0.0
         self.state = "구조 X"
         self.latest_jpeg: bytes | None = None
         self.status: dict[str, object] = {
             "state": "구조 X",
             "running": False,
+            "manual": False,
             "alert": False,
             "action": "정지",
             "boat": None,
@@ -252,8 +293,13 @@ class SimpleServerState:
         self.boat.arm()
         with self.lock:
             self.running = True
+            self.manual_active = False
+            self.manual_steer = 0.0
+            self.manual_thr = 0
+            self.manual_action = "정지"
             self.state = "구조 O"
             self.status["running"] = True
+            self.status["manual"] = False
             self.status["state"] = "구조 O"
             self.status["esp32_ok"] = self.boat.ok
             self.status["esp32_msg"] = self.boat.msg
@@ -263,9 +309,52 @@ class SimpleServerState:
         self.boat.stop()
         with self.lock:
             self.running = False
+            self.manual_active = False
+            self.manual_steer = 0.0
+            self.manual_thr = 0
+            self.manual_action = "정지"
             self.state = "구조 X"
             self.status["running"] = False
+            self.status["manual"] = False
             self.status["state"] = "구조 X"
+            self.status["action"] = "정지"
+            self.status["esp32_ok"] = self.boat.ok
+            self.status["esp32_msg"] = self.boat.msg
+            return dict(self.status)
+
+    def manual_control(self, steering: float, throttle_pct: int, active: bool) -> dict[str, object]:
+        if active:
+            label, steer_f, thr_i = compute_manual_command(steering, throttle_pct)
+            with self.lock:
+                self.running = False
+                self.manual_active = True
+                self.manual_steer = steer_f
+                self.manual_thr = thr_i
+                self.manual_action = label
+                self.manual_last_t = time.monotonic()
+                self.state = "수동 조작"
+            self.boat.control(steer_f, thr_i)
+            with self.lock:
+                self.status["state"] = self.state
+                self.status["running"] = self.running
+                self.status["manual"] = self.manual_active
+                self.status["action"] = self.manual_action if self.manual_active else "정지"
+                self.status["esp32_ok"] = self.boat.ok
+                self.status["esp32_msg"] = self.boat.msg
+                return dict(self.status)
+
+        with self.lock:
+            self.manual_active = False
+            self.manual_steer = 0.0
+            self.manual_thr = 0
+            self.manual_action = "정지"
+            if self.state == "수동 조작":
+                self.state = "구조 X"
+        self.boat.control(0.0, 0)
+        with self.lock:
+            self.status["state"] = self.state
+            self.status["running"] = self.running
+            self.status["manual"] = self.manual_active
             self.status["action"] = "정지"
             self.status["esp32_ok"] = self.boat.ok
             self.status["esp32_msg"] = self.boat.msg
@@ -334,16 +423,31 @@ class SimpleServerState:
 
                 with self.lock:
                     is_running = self.running
-                    cur_state = self.state
+                    is_manual = self.manual_active
+                    m_steer = self.manual_steer
+                    m_thr = self.manual_thr
+                    m_last_t = self.manual_last_t
 
                 now = time.monotonic()
-                if is_running and (now - last_ctrl_t) >= 0.14:
+                if is_manual:
+                    if (now - m_last_t) > 0.45:
+                        self.boat.stop()
+                        with self.lock:
+                            self.manual_active = False
+                            self.manual_steer = 0.0
+                            self.manual_thr = 0
+                            self.manual_action = "정지"
+                            if self.state == "수동 조작":
+                                self.state = "구조 X"
+                    elif (now - last_ctrl_t) >= 0.14:
+                        last_ctrl_t = now
+                        self.boat.control(m_steer, m_thr)
+                elif is_running and (now - last_ctrl_t) >= 0.14:
                     last_ctrl_t = now
                     if action == "성공":
                         self.boat.stop()
                         with self.lock:
                             self.running = False
-                            cur_state = "구조 성공"
                             self.state = "구조 성공"
                     else:
                         self.boat.control(steer, thr)
@@ -370,11 +474,20 @@ class SimpleServerState:
                 with self.lock:
                     if ok_jpg:
                         self.latest_jpeg = buf.tobytes()
+                    cur_state = self.state
+                    cur_running = self.running
+                    cur_manual = self.manual_active
+                    cur_manual_action = self.manual_action
                     self.status = {
                         "state": cur_state,
-                        "running": self.running,
+                        "running": cur_running,
+                        "manual": cur_manual,
                         "alert": alert,
-                        "action": "성공" if cur_state == "구조 성공" else (action if self.running else "정지"),
+                        "action": (
+                            cur_manual_action
+                            if cur_manual
+                            else ("성공" if cur_state == "구조 성공" else (action if cur_running else "정지"))
+                        ),
                         "boat": [round(boat_xy[0], 1), round(boat_xy[1], 1)] if boat_xy is not None else None,
                         "target": [round(target_xy[0], 1), round(target_xy[1], 1)] if target_xy is not None else None,
                         "boat_vec": [round(boat_vec[0], 2), round(boat_vec[1], 2)] if boat_vec is not None else None,
@@ -444,13 +557,30 @@ def make_handler(app: SimpleServerState):
 
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
-            if length > 0:
-                self.rfile.read(length)
+            raw_body = self.rfile.read(length) if length > 0 else b""
             if self.path == "/start":
                 self._send_json(HTTPStatus.OK, app.start_boat())
                 return
             if self.path == "/stop":
                 self._send_json(HTTPStatus.OK, app.stop_boat())
+                return
+            if self.path == "/manual":
+                try:
+                    data = json.loads(raw_body.decode("utf-8") or "{}")
+                    if not isinstance(data, dict):
+                        raise ValueError("expected JSON object")
+                    steering = float(data.get("steering", 0.0))
+                    if "throttle_dir" in data and data["throttle_dir"] is not None:
+                        tdir = int(data["throttle_dir"])
+                        base_thr = max(70, min(100, int(app.args.throttle)))
+                        throttle_pct = base_thr * (1 if tdir > 0 else (-1 if tdir < 0 else 0))
+                    else:
+                        throttle_pct = int(data.get("throttle_pct", 0))
+                    active = bool(data.get("active", steering != 0.0 or throttle_pct != 0))
+                except (UnicodeDecodeError, ValueError, TypeError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
+                    return
+                self._send_json(HTTPStatus.OK, app.manual_control(steering, throttle_pct, active))
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
